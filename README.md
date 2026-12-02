@@ -49,7 +49,7 @@ directory for `.shared-ghci/`. Set `SHARED_GHCI_DIR` to override.
 In a Haskell project root:
 
 ```sh
-ghci-session up                         # start (cabal repl) and attach
+ghci-session up                         # start (cabal repl), or restart if GHCi exited; attach
 ghci-session start -- cabal repl mylib  # pick a component; don't attach
 ghci-session start -- stack ghci
 ghci-session start -- ./repl.sh         # any wrapper script, e.g. GHCi in docker
@@ -63,7 +63,8 @@ interfere with your normal tmux sessions. That server keeps 100,000 lines of
 scrollback. If GHCi exits (`:q`, a crash, a failed build), anyone attached
 is detached automatically. The session stays in place, so the agent can still
 see why GHCi exited and restart it, and `ghci-session attach` shows the last
-output. `ghci-session restart` starts GHCi again.
+output. `ghci-session up`, `start` or `restart` starts GHCi again in the same
+session. `up` and `start` reuse the original command unless you give a new one.
 
 `.shared-ghci/` contains a `.gitignore` that ignores the whole directory.
 

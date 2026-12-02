@@ -127,6 +127,14 @@ tests =
           -- the setup must be typed again after a restart
           assertContains "GHCi is ready" =<< ok env "ghci_restart" ["timeout_seconds" .= (120 :: Int)]
           (@?= "8") =<< eval env "double 4"
+  , test "ghci-session start restarts GHCi after it exits" $ \_ ->
+      withProject ["ghci", "Demo.hs"] (\_ -> pure ()) $ \dir -> withServer dir $ \env -> do
+        assertContains "GHCi is ready" =<< ok env "ghci_wait" ["timeout_seconds" .= (60 :: Int)]
+        failsWith env "ghci_eval" ["command" .= (":quit" :: Text)] "GHCi has exited"
+        script <- makeAbsolute ("bin" </> "ghci-session")
+        callProcessIn dir script ["start"]
+        assertContains "GHCi is ready" =<< ok env "ghci_wait" ["timeout_seconds" .= (60 :: Int)]
+        (@?= "42") =<< eval env "double 21"
   , test "keeps working when the prompt changes" $ \env -> do
       (@?= "(no output)") =<< eval env ":set prompt \"changed> \""
       (@?= "42") =<< eval env "double 21"

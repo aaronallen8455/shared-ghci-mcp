@@ -6,8 +6,9 @@
 # `tmux pipe-pane`, so nothing is lost to scrollback limits.
 #
 # Usage (run from your project root):
-#   ghci-session start [-- CMD...]   start GHCi (default CMD: cabal repl)
-#   ghci-session up    [-- CMD...]   start if not running, then attach
+#   ghci-session start [-- CMD...]   start GHCi (default CMD: cabal repl); if
+#                                    GHCi has exited, start it again
+#   ghci-session up    [-- CMD...]   start (or restart, if GHCi exited), then attach
 #   ghci-session attach              attach your terminal to the session
 #   ghci-session restart             restart GHCi with the same command
 #   ghci-session stop                kill the session (the log is kept)
@@ -64,12 +65,42 @@ session_name_for() {
 
 is_running() { t has-session -t "=$1" 2>/dev/null; }
 
+# Has GHCi exited, leaving the session with a dead pane?
+is_dead() { [[ "$(t display-message -p -t "=$1:" '#{pane_dead}' 2>/dev/null)" == 1 ]]; }
+
+state_set() { # state_set FILE KEY VALUE
+  local tmp="$1.tmp"
+  grep -v "^$2=" "$1" > "$tmp" || true
+  printf '%s=%s\n' "$2" "$3" >> "$tmp"
+  mv "$tmp" "$1"
+}
+
+# Start GHCi again in an existing session, logging a marker first.
+respawn() { # respawn SESSION DIR CMDSTR LOG
+  printf '\n===== shared-ghci: restarted %s =====\n' "$(date)" >> "$4"
+  t respawn-pane -k -t "=$1:" -c "$2" "$3"
+}
+
 cmd_start() {
   local dir="$PWD" state sess log
   state="$dir/$STATE_DIRNAME"
   sess="$(session_name_for "$dir")"
   if is_running "$sess"; then
-    echo "GHCi session '$sess' is already running (ghci-session attach / restart / stop)."
+    local cmdstr
+    cmdstr="$(state_get "$state/state" cmd)"
+    if (( $# > 0 )); then cmdstr="$(printf '%q ' "$@")"; fi
+    if is_dead "$sess"; then
+      # GHCi exited (e.g. :q); start it again in the same session.
+      state_set "$state/state" cmd "$cmdstr"
+      respawn "$sess" "$dir" "$cmdstr" "$(state_get "$state/state" log)"
+      echo "GHCi had exited; restarted it in '$sess': $cmdstr"
+    elif [[ "$cmdstr" != "$(state_get "$state/state" cmd)" ]]; then
+      echo "GHCi session '$sess' is already running a different command:"
+      echo "  $(state_get "$state/state" cmd)"
+      echo "Use 'ghci-session stop' first to start it with a new one."
+    else
+      echo "GHCi session '$sess' is already running (ghci-session attach / restart / stop)."
+    fi
     return 0
   fi
 
@@ -128,8 +159,7 @@ cmd_restart() {
   sess="$(state_get "$state" session)"; cmdstr="$(state_get "$state" cmd)"
   log="$(state_get "$state" log)"
   is_running "$sess" || die "session '$sess' is not running; use 'ghci-session start'"
-  printf '\n===== shared-ghci: restarted %s =====\n' "$(date)" >> "$log"
-  t respawn-pane -k -t "=$sess:" -c "$dir" "$cmdstr"
+  respawn "$sess" "$dir" "$cmdstr" "$log"
   echo "Restarted GHCi in '$sess'."
 }
 
@@ -145,9 +175,7 @@ cmd_status() {
   dir="$(find_project)"; state="$dir/$STATE_DIRNAME/state"
   sess="$(state_get "$state" session)"
   if is_running "$sess"; then
-    local dead
-    dead="$(t display-message -p -t "=$sess:" '#{pane_dead}')"
-    if [[ "$dead" == 1 ]]; then echo "session '$sess': GHCi has EXITED (ghci-session restart)"
+    if is_dead "$sess"; then echo "session '$sess': GHCi has EXITED (ghci-session restart, or up)"
     else echo "session '$sess': running"; fi
   else
     echo "session '$sess': not running"
