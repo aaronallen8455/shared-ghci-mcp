@@ -19,6 +19,10 @@ module SharedGhci.Output
   , findCompletion
   , partialOutput
   , trailingLine
+    -- * Is GHCi at its prompt?
+  , PromptState (..)
+  , promptState
+  , sttyEcho
     -- * Cleaning terminal output
   , decodeLenient
   , clean
@@ -153,6 +157,51 @@ trailingLine :: BS.ByteString -> Text
 trailingLine dat = case clean dat of
   [] -> ""
   ls -> last ls
+
+------------------------------------------------------------------------------
+-- Is GHCi at its prompt?
+
+-- | How the last line of output compares with GHCi's prompt.
+data PromptState
+  = AtPrompt
+  | TypedInput Text -- ^ the prompt, then text typed but not yet entered
+  | NotAtPrompt
+  deriving (Eq, Show)
+
+-- | Compare the trailing line of output with a known prompt (both without
+-- trailing whitespace). Runs of digits in the prompt match any digits, since
+-- prompts often show a line number or the time.
+promptState :: Text -> Text -> PromptState
+promptState prompt line = case promptPrefixLength prompt line of
+  Just n
+    | n == T.length line -> AtPrompt
+    | otherwise -> TypedInput (T.strip (T.drop n line))
+  Nothing -> NotAtPrompt
+
+-- | If @s@ starts with text matching prompt @p@, the length of that text.
+promptPrefixLength :: Text -> Text -> Maybe Int
+promptPrefixLength p0 s0 = go p0 s0 0
+  where
+    go p s n = case T.uncons p of
+      Nothing -> Just n
+      Just (c, p')
+        | isDigit c ->
+            let (ds, s') = T.span isDigit s
+             in if T.null ds then Nothing else go (T.dropWhile isDigit p) s' (n + T.length ds)
+        | otherwise -> case T.uncons s of
+            Just (d, s') | c == d -> go p' s' (n + 1)
+            _ -> Nothing
+
+-- | Whether terminal echo is on, from the output of @stty -a@. GHCi's line
+-- editor turns echo off while it waits at the prompt (it draws what you type
+-- itself), and it is back on whenever anything else is running.
+sttyEcho :: Text -> Maybe Bool
+sttyEcho out
+  | "-echo" `elem` ws = Just False
+  | "echo" `elem` ws = Just True
+  | otherwise = Nothing
+  where
+    ws = T.words out
 
 ------------------------------------------------------------------------------
 -- Cleaning terminal output

@@ -132,9 +132,13 @@ You may want to add this to a project's `CLAUDE.md`:
 - A command that reads from stdin (e.g. `getLine`) receives the end-marker
   line as its input, and the agent's call then times out. `ghci_interrupt`
   recovers.
-- The agent can only tell that you're mid-way through typing a line, not
-  that you're running something. If you are, its command waits in GHCi's
-  input until yours finishes.
+- The agent won't type anything while you're running something in GHCi (a
+  server started with `:main`, a long evaluation, a `:reload`). It tells by
+  terminal echo: GHCi turns echo off while it waits at its prompt, and it is on
+  otherwise. Behind a wrapper that keeps the outer terminal raw, such as
+  `docker run -it`, echo tells it nothing, so it relies on the last line of
+  output looking like GHCi's prompt instead. `ghci_wait` waits until GHCi is
+  back at its prompt.
 - The prompt is removed from the agent's output by matching it against the
   prompt GHCi shows next. Runs of digits (line numbers, clocks) match any
   digits, but a prompt that changes in other ways between consecutive prompts

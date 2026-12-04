@@ -15,7 +15,7 @@ import Data.Aeson.Types (Pair, Parser, parseMaybe)
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
 import Data.IORef
-import Data.List (sort)
+import Data.List (isSuffixOf, sort)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -25,6 +25,7 @@ import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..), exitSuccess)
 import System.FilePath ((</>))
 import System.IO
+import System.Info (os)
 import System.IO.Temp (createTempDirectory, getCanonicalTemporaryDirectory)
 import System.Process hiding (env)
 import System.Timeout (timeout)
@@ -102,6 +103,17 @@ tests =
       envTmux env ["send-keys", "-t", envTarget env, "C-u"]
       threadDelay 500000
       (@?= "2") =<< eval env "1+1"
+  , test "won't send while the user is running something" $ \env -> do
+      -- what the user might do with :main for a server, in miniature
+      envTmux env ["send-keys", "-t", envTarget env, "-l", "Control.Concurrent.threadDelay 4000000 >> putStrLn \"user done\""]
+      envTmux env ["send-keys", "-t", envTarget env, "Enter"]
+      threadDelay 1000000
+      failsWith env "ghci_eval" ["command" .= ("1+1" :: Text)] "isn't at its prompt"
+      assertContains "state:   busy" =<< ok env "ghci_status" []
+      ready <- ok env "ghci_wait" ["timeout_seconds" .= (30 :: Int)]
+      assertContains "GHCi is ready" ready
+      assertContains "user done" ready
+      (@?= "2") =<< eval env "1+1"
   , test "reports status" $ \env -> do
       out <- ok env "ghci_status" ["lines" .= (5 :: Int)]
       assertContains "state:   idle at the prompt" out
@@ -135,6 +147,21 @@ tests =
         callProcessIn dir script ["start"]
         assertContains "GHCi is ready" =<< ok env "ghci_wait" ["timeout_seconds" .= (60 :: Int)]
         (@?= "42") =<< eval env "double 21"
+  , test "behind a docker-like wrapper, uses the prompt to tell GHCi is busy" $ \_ ->
+      -- `script` runs GHCi in a terminal of its own and keeps the outer one in
+      -- raw mode, as `docker run -it` does, so terminal echo tells us nothing.
+      withProject scriptWrapper (\_ -> pure ()) $ \dir -> withServer dir $ \env -> do
+        st <- readState dir
+        let tmuxIn args = callProcess (T.unpack (get' "tmux" st)) (["-L", T.unpack (get' "socket" st)] ++ args)
+            target = "=" ++ T.unpack (get' "session" st) ++ ":"
+        assertContains "GHCi is ready" =<< ok env "ghci_wait" ["timeout_seconds" .= (60 :: Int)]
+        (@?= "42") =<< eval env "double 21"
+        tmuxIn ["send-keys", "-t", target, "-l", "Control.Concurrent.threadDelay 4000000 >> putStrLn \"user done\""]
+        tmuxIn ["send-keys", "-t", target, "Enter"]
+        threadDelay 1000000
+        failsWith env "ghci_eval" ["command" .= ("1+1" :: Text)] "doesn't appear to be at its prompt"
+        assertContains "GHCi is ready" =<< ok env "ghci_wait" ["timeout_seconds" .= (30 :: Int)]
+        (@?= "2") =<< eval env "1+1"
   , test "keeps working when the prompt changes" $ \env -> do
       (@?= "(no output)") =<< eval env ":set prompt \"changed> \""
       (@?= "42") =<< eval env "double 21"
@@ -163,6 +190,15 @@ writeWrapper dir = do
   TIO.writeFile f "#!/bin/sh\necho 'starting container...'\nsleep 1\nexec ghci Demo.hs\n"
   p <- getPermissions f
   setPermissions f (setOwnerExecutable True p)
+
+-- | Run GHCi under `script`, whose arguments differ between BSD and GNU.
+scriptWrapper :: [String]
+scriptWrapper
+  | os == "darwin" || "bsd" `isSuffixOf` os = ["script", "-q", "/dev/null", "ghci", "Demo.hs"]
+  | otherwise = ["script", "-qfec", "ghci Demo.hs", "/dev/null"]
+
+get' :: Text -> [(Text, Text)] -> Text
+get' k st = fromMaybe (error ("state file has no " ++ T.unpack k)) (lookup k st)
 
 -- | A project .ghci that sets its own prompt, as many do.
 dotGhci :: Text

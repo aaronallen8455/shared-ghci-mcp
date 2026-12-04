@@ -16,6 +16,7 @@ main =
     testGroup
       "unit"
       [ sentinelTests
+      , promptStateTests
       , stripAnsiTests
       , renderLineTests
       , cleanTests
@@ -75,6 +76,32 @@ sentinelTests =
         ( input <> "\r\n" <> output <> prompt <> sentinelCommand n <> "\r\n"
             <> "<<shared-ghci:" <> T.pack (show (n :: Integer)) <> ">>\r\n" <> prompt
         )
+
+promptStateTests :: TestTree
+promptStateTests =
+  testGroup
+    "at the prompt?"
+    [ testCase "the prompt alone means GHCi is waiting" $
+        promptState "ghci>" "ghci>" @?= AtPrompt
+    , testCase "text after the prompt is unsent input" $
+        promptState "ghci>" "ghci> map (+1" @?= TypedInput "map (+1"
+    , testCase "numbers in the prompt may change" $
+        promptState "16 Demo $" "17 Demo $" @?= AtPrompt
+    , testCase "input after a prompt with a changed number" $
+        promptState "16 Demo $" "17 Demo $ x" @?= TypedInput "x"
+    , testCase "program output is not the prompt" $
+        promptState "ghci>" "Listening on port 8080" @?= NotAtPrompt
+    , testCase "an empty last line is not the prompt" $
+        promptState "ghci>" "" @?= NotAtPrompt
+    , testCase "stty on macOS: echo off" $
+        sttyEcho "lflags: -icanon isig iexten -echo echoe -echok echoke -echonl echoctl" @?= Just False
+    , testCase "stty on macOS: echo on" $
+        sttyEcho "lflags: -icanon isig iexten echo echoe -echok echoke -echonl echoctl" @?= Just True
+    , testCase "stty on Linux" $
+        sttyEcho "isig icanon iexten echo echoe echok -echonl -noflsh -xcase" @?= Just True
+    , testCase "unrecognised stty output" $
+        sttyEcho "stty: /dev/ttys9: No such file or directory" @?= Nothing
+    ]
 
 stripAnsiTests :: TestTree
 stripAnsiTests =
