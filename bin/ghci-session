@@ -75,9 +75,16 @@ state_set() { # state_set FILE KEY VALUE
   mv "$tmp" "$1"
 }
 
-# Start GHCi again in an existing session, logging a marker first.
+# Start GHCi again in an existing session, logging a marker first. tmux 3.8
+# closes a pane's pipe-pane when its process exits, so if it is closed, reopen
+# it under a placeholder process before GHCi starts. (pipe-pane -o would close
+# a pipe that is still open.)
 respawn() { # respawn SESSION DIR CMDSTR LOG
   printf '\n===== shared-ghci: restarted %s =====\n' "$(date)" >> "$4"
+  t respawn-pane -k -t "=$1:" -c "$2" "sleep 86400"
+  if [[ "$(t display-message -p -t "=$1:" '#{pane_pipe}')" != 1 ]]; then
+    t pipe-pane -t "=$1:" "cat >> $(printf '%q' "$4")"
+  fi
   t respawn-pane -k -t "=$1:" -c "$2" "$3"
 }
 

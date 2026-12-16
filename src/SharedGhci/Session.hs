@@ -482,6 +482,13 @@ restart sess timeout = do
         ++ " =====\n"
   writeIORef (sPending sess) Nothing
   writeIORef (sPrompt sess) Nothing
+  -- tmux 3.8 closes a pane's pipe-pane when its process exits, so if it is
+  -- closed, reopen it under a placeholder process before GHCi starts.
+  -- (pipe-pane -o would close a pipe that is still open.)
+  tmuxOk st ["respawn-pane", "-k", "-t", paneTarget st, "-c", stDir st, "sleep 86400"]
+  (_, piped, _) <- tmux st ["display-message", "-p", "-t", paneTarget st, "#{pane_pipe}"]
+  when (T.strip (T.pack piped) /= "1") $
+    tmuxOk st ["pipe-pane", "-t", paneTarget st, "cat >> " ++ shellQuote (stLog st)]
   tmuxOk st ["respawn-pane", "-k", "-t", paneTarget st, "-c", stDir st, stCmd st]
   threadDelay 200000
   waitCmd sess timeout
@@ -527,3 +534,7 @@ showSecs d
   | otherwise = T.pack (show d)
   where
     r = round d :: Integer
+
+-- | Quote a string for sh.
+shellQuote :: String -> String
+shellQuote x = "'" ++ concatMap (\c -> if c == '\'' then "'\\''" else [c]) x ++ "'"
