@@ -110,7 +110,7 @@ GHCi in Docker:
 | Tool             | Purpose                                                         |
 |------------------|-----------------------------------------------------------------|
 | `ghci_reload`    | `:reload` and return the compiler errors and warnings           |
-| `ghci_eval`      | Any GHCi input: expressions, `:t`, `:i`, `:browse`, multi-line code (wrapped in `:{ :}` automatically) |
+| `ghci_eval`      | Any GHCi input: expressions, `:t`, `:i`, `:browse`, multi-line code (wrapped in `:{ :}` automatically; imports and `:` commands on their own lines are sent separately) |
 | `ghci_wait`      | Keep waiting for a command that timed out, or for GHCi to start |
 | `ghci_interrupt` | Send Ctrl-C                                                     |
 | `ghci_restart`   | Restart GHCi with the original command (e.g. after `.cabal` changes) |

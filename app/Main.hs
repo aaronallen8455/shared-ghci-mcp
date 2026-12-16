@@ -124,7 +124,8 @@ tools =
       \anything you could type at the GHCi prompt: expressions, `let` bindings, \
       \and commands such as `:t expr`, `:i Name`, `:k Type`, `:browse Mod`, \
       \`:load File.hs`, `:set -XFoo`. Multi-line input is wrapped in :{ :} \
-      \automatically. A human may be watching or using the same session, so don't \
+      \automatically; imports and `:` commands at the start of a line are sent \
+      \separately, but put independent expressions in separate calls. A human may be watching or using the same session, so don't \
       \run commands that take over the terminal for a long time without reason. \
       \Refuses while GHCi isn't at its prompt (e.g. the user is running :main); \
       \ghci_wait waits for it. \

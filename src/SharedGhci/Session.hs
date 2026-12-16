@@ -313,14 +313,61 @@ sendCommand sess command timeout = do
             \for it, or ghci_interrupt to cancel it."
     Nothing -> pure ()
   requireReady sess st
-  let ls = prepareInput command
-  when (null ls) $ throwG "empty command"
-  startPending sess st ls False
-  snd <$> waitPending sess st timeout
+  let units = prepareInput command
+  when (null units) $ throwG "empty command"
+  deadline <- (+ timeout) <$> getMonotonicTime
+  -- Each unit gets its own sentinel: GHCi echoes a line only when it reads
+  -- it, so typing several units at once would interleave echoes and output.
+  let go acc [] = formatOutput st acc
+      go acc (u : rest) = do
+        startPending sess st u False
+        now <- getMonotonicTime
+        r <- awaitPending sess st (max 0 (deadline - now))
+        case r of
+          Right out -> go (acc ++ out) rest
+          Left partial -> do
+            out <- formatOutput st (acc ++ partial)
+            let unsent
+                  | null rest = ""
+                  | otherwise =
+                      "; " <> T.pack (show (length rest)) <> " later input(s) weren't sent: send them "
+                        <> "again once it finishes"
+            pure $
+              out <> "\n\n[still running after " <> showSecs timeout
+                <> "s: call ghci_wait to keep waiting, or ghci_interrupt to cancel" <> unsent <> "]"
+  go [] units
 
 -- | Wait for the pending sentinel. Returns whether it arrived, and the output.
 waitPending :: Session -> State -> Double -> IO (Bool, Text)
 waitPending sess st timeout = do
+  p <- maybe (throwG "nothing is pending") pure =<< readIORef (sPending sess)
+  r <- awaitPending sess st timeout
+  case r of
+    Right out
+      | pProbe p -> (,) True . ("GHCi is ready. Recent output:\n\n" <>) <$> logTail st 40
+      | otherwise -> (,) True <$> formatOutput st out
+    Left partial
+      | pProbe p -> do
+          t <- logTail st 20
+          pure
+            ( False
+            , "GHCi isn't ready after " <> showSecs timeout <> "s (still starting, "
+                <> "or busy). Call ghci_wait again to keep waiting. Recent output:\n\n"
+                <> t
+            )
+      | otherwise -> do
+          out <- formatOutput st partial
+          pure
+            ( False
+            , out <> "\n\n[still running after " <> showSecs timeout
+                <> "s: call ghci_wait to keep waiting, or ghci_interrupt to cancel]"
+            )
+
+-- | Wait up to @timeout@ seconds for the pending sentinel. Gives the output
+-- lines if it arrived (and clears the pending command), or else the output
+-- so far.
+awaitPending :: Session -> State -> Double -> IO (Either [Text] [Text])
+awaitPending sess st timeout = do
   p <- maybe (throwG "nothing is pending") pure =<< readIORef (sPending sess)
   deadline <- (+ timeout) <$> getMonotonicTime
   let readSince = do
@@ -338,30 +385,11 @@ waitPending sess st timeout = do
             case filter (not . T.null) (cPrompt c) of
               [] -> pure ()
               ps -> writeIORef (sPrompt sess) (Just (last ps))
-            out <- formatOutput st (cOutput c)
-            if pProbe p
-              then (,) True . ("GHCi is ready. Recent output:\n\n" <>) <$> logTail st 40
-              else pure (True, out)
+            pure (Right (cOutput c))
           Nothing -> do
             now <- getMonotonicTime
             if now >= deadline
-              then
-                if pProbe p
-                  then do
-                    t <- logTail st 20
-                    pure
-                      ( False
-                      , "GHCi isn't ready after " <> showSecs timeout <> "s (still starting, "
-                          <> "or busy). Call ghci_wait again to keep waiting. Recent output:\n\n"
-                          <> t
-                      )
-                  else do
-                    partial <- formatOutput st (partialOutput (pLines p) dat)
-                    pure
-                      ( False
-                      , partial <> "\n\n[still running after " <> showSecs timeout
-                          <> "s: call ghci_wait to keep waiting, or ghci_interrupt to cancel]"
-                      )
+              then pure (Left (partialOutput (pLines p) dat))
               else do
                 ps <- paneState st
                 when (ps /= Running) $ do

@@ -212,10 +212,27 @@ decodeLenient = decodeUtf8With lenientDecode
 
 -- | Turn raw terminal output into lines of plain text.
 clean :: BS.ByteString -> [Text]
-clean = map (renderLine . T.dropWhileEnd (== '\r')) . T.splitOn "\n" . stripAnsi . decodeLenient
+clean = map (renderLine . T.dropWhileEnd (== '\r')) . T.splitOn "\n" . stripAnsi . lineEdits . decodeLenient
+
+-- | Line editors may redraw input with cursor movement rather than
+-- backspaces (haskeline does under tmux 3.6). Turn @ESC [ n D@ (cursor left)
+-- into @n@ backspaces and @ESC [ K@ (erase to the end of the line) into DEL,
+-- which 'renderLine' applies.
+lineEdits :: Text -> Text
+lineEdits t = case T.breakOn "\ESC[" t of
+  (pre, rest)
+    | T.null rest -> pre
+    | otherwise ->
+        let body = T.drop 2 rest
+            (digits, after) = T.span isDigit body
+            count = if T.null digits then 1 else min 1000 (read (T.unpack (T.takeEnd 4 digits)))
+         in case T.uncons after of
+              Just ('D', r) -> pre <> T.replicate count "\b" <> lineEdits r
+              Just ('K', r) | digits `elem` ["", "0"] -> pre <> "\DEL" <> lineEdits r
+              _ -> pre <> "\ESC[" <> lineEdits body
 
 -- | Remove terminal escape sequences (colours, cursor movement, titles) and
--- bell characters.
+-- bell characters. NEL becomes a newline.
 stripAnsi :: Text -> Text
 stripAnsi = T.concat . go
   where
@@ -224,6 +241,9 @@ stripAnsi = T.concat . go
        in plain : case T.uncons rest of
             Nothing -> []
             Just ('\a', r) -> go r
+            -- NEL (next line): haskeline ends echoed input with it under some
+            -- terminals (e.g. tmux 3.6) instead of CR LF
+            Just (_, r) | Just ('E', r') <- T.uncons r -> "\n" : go r'
             Just (_, r) -> go (skipEscape r)
     -- the text after an ESC, with the rest of the escape sequence removed
     skipEscape r = case T.uncons r of
@@ -244,14 +264,16 @@ stripAnsi = T.concat . go
               _ -> dropOsc r'
             Nothing -> T.empty
 
--- | Apply carriage returns and backspaces within one line the way a terminal
--- would, and drop trailing whitespace.
+-- | Apply carriage returns, backspaces and DEL (erase to the end of the line,
+-- from 'lineEdits') within one line the way a terminal would, and drop
+-- trailing whitespace.
 renderLine :: Text -> Text
 renderLine l
-  | not (T.any (\c -> c == '\r' || c == '\b') l) = T.stripEnd l
+  | not (T.any (\c -> c == '\r' || c == '\b' || c == '\DEL') l) = T.stripEnd l
   | otherwise = T.stripEnd (T.pack (toList (fst (T.foldl' step (Seq.empty, 0) l))))
   where
     step (buf, _) '\r' = (buf, 0)
+    step (buf, p) '\DEL' = (Seq.take p buf, p)
     step (buf, p) '\b' = (buf, max 0 (p - 1))
     step (buf, p) c
       | p < Seq.length buf = (Seq.update p c buf, p + 1)
@@ -260,17 +282,43 @@ renderLine l
 ------------------------------------------------------------------------------
 -- Input
 
--- | Split input into the lines to type into GHCi. Tabs become spaces (a tab
--- would trigger completion), trailing blank lines are dropped, and multi-line
--- input is wrapped in @:{@ / @:}@ unless it already is. Empty input gives @[]@.
-prepareInput :: Text -> [Text]
-prepareInput command
-  | length ls > 1 && map T.strip (take 1 ls) /= [":{"] = [":{"] ++ ls ++ [":}"]
-  | otherwise = ls
+-- | Split input into /units/, each a list of lines GHCi reads as one input;
+-- they are sent one after another. Tabs become spaces (a tab would trigger
+-- completion).
+--
+-- GHCi commands (lines starting with @:@) and imports at column 0 are units
+-- of their own, as is a block already wrapped in @:{@ / @:}@. The remaining
+-- lines are grouped into one unit up to the next such line, so a type
+-- signature stays with its equations. Indented lines continue the unit
+-- above. A unit of several lines is wrapped in @:{@ / @:}@. Independent
+-- expressions on separate lines therefore still form one unit, which GHCi
+-- rejects. Empty input gives @[]@.
+prepareInput :: Text -> [[Text]]
+prepareInput command = filter (not . null) (map finish (units ls))
   where
-    ls =
-      dropWhileEnd (T.all isSpace) . T.splitOn "\n" . T.replace "\t" "    " $
-        T.filter (/= '\r') command
+    ls = T.splitOn "\n" . T.replace "\t" "    " $ T.filter (/= '\r') command
+
+    units [] = []
+    units (l : rest)
+      | isOpen l =
+          let (body, after) = break isClose rest
+           in Left (l : body ++ [":}"]) : units (drop 1 after)
+      | standalone l =
+          let (more, after) = span continues rest in Right (l : more) : units after
+      | otherwise =
+          let (more, after) = break startsUnit rest in Right (l : more) : units after
+
+    finish (Left raw) = raw
+    finish (Right xs) = case dropWhile blank (dropWhileEnd blank xs) of
+      ys@(_ : _ : _) -> [":{"] ++ ys ++ [":}"]
+      ys -> ys
+
+    isOpen = (== ":{") . T.strip
+    isClose = (== ":}") . T.strip
+    standalone x = ":" `T.isPrefixOf` x || x == "import" || "import " `T.isPrefixOf` x
+    startsUnit x = isOpen x || standalone x
+    continues x = blank x || maybe False (isSpace . fst) (T.uncons x)
+    blank = T.all isSpace
 
 ------------------------------------------------------------------------------
 -- Long output

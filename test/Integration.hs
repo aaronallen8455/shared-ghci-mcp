@@ -67,6 +67,9 @@ tests =
   , test "sends multi-line input containing tabs" $ \env -> do
       (@?= "(no output)") =<< eval env "triple :: Int -> Int\ntriple x =\n\tx * 3"
       (@?= "15") =<< eval env "triple 5"
+  , test "sends imports, commands and code as separate inputs" $ \env ->
+      (@?= "isUpper :: Char -> Bool\nTrue")
+        =<< eval env "import Data.Char (isUpper)\n:t isUpper\nisUpper 'A'"
   , test "reload returns a long error in full" $ \env -> do
       TIO.writeFile (envDir env </> "Demo.hs") (demoSource <> badDefinition)
       out <- ok env "ghci_reload" []

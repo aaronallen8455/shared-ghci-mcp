@@ -147,6 +147,12 @@ cleanTests =
         clean (enc "\ESC[31mError\ESC[0m\r\n") @?= ["Error", ""]
     , testCase "decodes UTF-8" $
         clean (BS.pack [0xE2, 0x80, 0xA2, 0x20, 0x78]) @?= ["\x2022 x"]
+    , testCase "NEL ends a line" $
+        clean (enc "\ESC[?1h\ESC=ghci> double 21\ESCE\ESC[?1l\ESC>42\r\n") @?= ["ghci> double 21", "42", ""]
+    , testCase "applies cursor-left and erase-line redraws" $
+        clean (enc "ghci> map (+1\ESC[7D\ESC[K") @?= ["ghci>"]
+    , testCase "cursor-left without a count moves one column" $
+        clean (enc "abc\ESC[DX") @?= ["abX"]
     , testCase "replaces invalid UTF-8 instead of failing" $
         clean (BS.pack [0x61, 0xFF, 0x62]) @?= ["a\xFFFD\&b"]
     ]
@@ -156,17 +162,33 @@ prepareInputTests =
   testGroup
     "prepareInput"
     [ testCase "single line is sent as is" $
-        prepareInput "map (+1) [1,2]" @?= ["map (+1) [1,2]"]
-    , testCase "empty input gives no lines" $
+        prepareInput "map (+1) [1,2]" @?= [["map (+1) [1,2]"]]
+    , testCase "empty input gives no units" $
         prepareInput "  \n\n" @?= []
     , testCase "multi-line input is wrapped in :{ :}" $
-        prepareInput "f :: Int\nf = 1" @?= [":{", "f :: Int", "f = 1", ":}"]
+        prepareInput "f :: Int\nf = 1" @?= [[":{", "f :: Int", "f = 1", ":}"]]
     , testCase "input already wrapped is not wrapped again" $
-        prepareInput ":{\nf = 1\n:}" @?= [":{", "f = 1", ":}"]
+        prepareInput ":{\nf = 1\n:}" @?= [[":{", "f = 1", ":}"]]
+    , testCase "an unclosed :{ block is closed" $
+        prepareInput ":{\nf = 1" @?= [[":{", "f = 1", ":}"]]
     , testCase "tabs become spaces" $
-        prepareInput "f x =\n\tx" @?= [":{", "f x =", "    x", ":}"]
-    , testCase "CRLF and trailing blank lines are handled" $
-        prepareInput "1 +\r\n  2\r\n\r\n" @?= [":{", "1 +", "  2", ":}"]
+        prepareInput "f x =\n\tx" @?= [[":{", "f x =", "    x", ":}"]]
+    , testCase "CRLF and surrounding blank lines are handled" $
+        prepareInput "\r\n1 +\r\n  2\r\n\r\n" @?= [[":{", "1 +", "  2", ":}"]]
+    , testCase "imports and commands are sent separately from code" $
+        prepareInput "import Data.Char\n:set -XLambdaCase\n\nf :: Int\nf = 1\n:t f\nord 'a'"
+          @?= [ ["import Data.Char"]
+              , [":set -XLambdaCase"]
+              , [":{", "f :: Int", "f = 1", ":}"]
+              , [":t f"]
+              , ["ord 'a'"]
+              ]
+    , testCase "indented lines continue an import" $
+        prepareInput "import Data.List\n  ( sort\n  )\nsort [2, 1]"
+          @?= [[":{", "import Data.List", "  ( sort", "  )", ":}"], ["sort [2, 1]"]]
+    , testCase "a :{ block between other input is kept as is" $
+        prepareInput "import Data.Char\n:{\n1 +\n2\n:}\n:t ord"
+          @?= [["import Data.Char"], [":{", "1 +", "2", ":}"], [":t ord"]]
     ]
 
 summarizeTests :: TestTree
