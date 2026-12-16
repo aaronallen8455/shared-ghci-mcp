@@ -14,7 +14,10 @@ through an MCP server.
   printed `<<shared-ghci:17>>` marks the end of the command's output. Your
   prompt, `.ghci` files and `:set prompt` don't matter.
 - **No clobbering.** The agent won't send a command while one of its own is
-  still running, or while you have a partly typed line at the prompt.
+  still running, or while you have a partly typed line at the prompt. Two
+  agents with their own MCP servers on the same session take turns too: a
+  lock file and `.shared-ghci/owner` (the server whose command is running)
+  keep one from typing over the other.
 
 ## Requirements
 
@@ -110,11 +113,21 @@ GHCi in Docker:
 | Tool             | Purpose                                                         |
 |------------------|-----------------------------------------------------------------|
 | `ghci_reload`    | `:reload` and return the compiler errors and warnings           |
-| `ghci_eval`      | Any GHCi input: expressions, `:t`, `:i`, `:browse`, multi-line code (wrapped in `:{ :}` automatically; imports and `:` commands on their own lines are sent separately) |
-| `ghci_wait`      | Keep waiting for a command that timed out, or for GHCi to start |
+| `ghci_eval`      | Any GHCi input: expressions, `:t`, `:i`, `:browse`, multi-line code (see below) |
+| `ghci_wait`      | Keep waiting for a command that timed out (sending any of its inputs not yet sent), or for GHCi to start |
 | `ghci_interrupt` | Send Ctrl-C                                                     |
 | `ghci_restart`   | Restart GHCi with the original command (e.g. after `.cabal` changes) |
 | `ghci_status`    | Show whether GHCi is ready, plus recent output (including yours) |
+
+`ghci_eval` splits its input into separate GHCi inputs and sends them one
+at a time. Imports, `:` commands, expressions and binds (`x <- getLine`,
+`let y = ...`) that start at column 0 are each sent on their own; indented
+lines continue the line above. Consecutive declarations (a signature and its
+equations, data types, instances) are sent together, wrapped in `:{ :}`. A
+line counts as a declaration if it starts with a keyword such as `data` or
+`instance`, or has `=` or `::` outside brackets; Template Haskell splices are
+kept with the declarations around them. If the command times out partway,
+`ghci_wait` sends the rest once the current input finishes.
 
 Output longer than 400 lines is shortened to the first 300 and last 60 lines.
 The full text goes to `.shared-ghci/last-output.txt`.

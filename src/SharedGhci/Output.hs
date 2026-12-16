@@ -30,6 +30,8 @@ module SharedGhci.Output
   , renderLine
     -- * Input
   , prepareInput
+  , ChunkKind (..)
+  , chunkKind
     -- * Long output
   , maxLines
   , headLines
@@ -41,7 +43,7 @@ module SharedGhci.Output
   ) where
 
 import qualified Data.ByteString as BS
-import Data.Char (isDigit, isSpace)
+import Data.Char (isAlpha, isAlphaNum, isDigit, isSpace)
 import Data.Foldable (toList)
 import Data.List (dropWhileEnd)
 import Data.Maybe (fromMaybe, listToMaybe)
@@ -288,11 +290,11 @@ renderLine l
 --
 -- GHCi commands (lines starting with @:@) and imports at column 0 are units
 -- of their own, as is a block already wrapped in @:{@ / @:}@. The remaining
--- lines are grouped into one unit up to the next such line, so a type
--- signature stays with its equations. Indented lines continue the unit
--- above. A unit of several lines is wrapped in @:{@ / @:}@. Independent
--- expressions on separate lines therefore still form one unit, which GHCi
--- rejects. Empty input gives @[]@.
+-- lines are split into /chunks/: a line at column 0 and the indented lines
+-- after it. Chunks that look like expressions or binds (see 'chunkKind') are
+-- units of their own; consecutive declaration chunks form one unit, so a
+-- type signature stays with its equations. A unit of several lines is
+-- wrapped in @:{@ / @:}@. Empty input gives @[]@.
 prepareInput :: Text -> [[Text]]
 prepareInput command = filter (not . null) (map finish (units ls))
   where
@@ -306,7 +308,8 @@ prepareInput command = filter (not . null) (map finish (units ls))
       | standalone l =
           let (more, after) = span continues rest in Right (l : more) : units after
       | otherwise =
-          let (more, after) = break startsUnit rest in Right (l : more) : units after
+          let (more, after) = break startsUnit rest
+           in map Right (splitDeclsAndExprs (l : more)) ++ units after
 
     finish (Left raw) = raw
     finish (Right xs) = case dropWhile blank (dropWhileEnd blank xs) of
@@ -319,6 +322,123 @@ prepareInput command = filter (not . null) (map finish (units ls))
     startsUnit x = isOpen x || standalone x
     continues x = blank x || maybe False (isSpace . fst) (T.uncons x)
     blank = T.all isSpace
+
+-- | What a chunk of code (a line at column 0 and its indented
+-- continuation lines) is, judged by a rough look at its tokens.
+data ChunkKind
+  = Neutral -- ^ only comments, pragmas and blank lines
+  | Standalone -- ^ an expression or a statement: sent on its own
+  | Declaration -- ^ grouped with neighbouring declarations
+  deriving (Eq, Show)
+
+-- | Split a group of lines without GHCi commands or imports into units:
+-- each expression or statement on its own, consecutive declarations
+-- together. Comment-only chunks go with the chunk after them.
+splitDeclsAndExprs :: [Text] -> [[Text]]
+splitDeclsAndExprs ls
+  | Standalone `notElem` map snd kinded = [ls]
+  | otherwise = merge (attachNeutral kinded)
+  where
+    kinded = [(c, chunkKind (T.intercalate "\n" c)) | c <- chunks ls]
+
+    attachNeutral ((c, Neutral) : (c', k) : rest) = attachNeutral ((c ++ c', k) : rest)
+    attachNeutral [(c, k), (c', Neutral)] = [(c ++ c', k)]
+    attachNeutral (x : rest) = x : attachNeutral rest
+    attachNeutral [] = []
+
+    merge ((c, Declaration) : (c', Declaration) : rest) = merge ((c ++ c', Declaration) : rest)
+    merge ((c, _) : rest) = c : merge rest
+    merge [] = []
+
+-- | Split lines at each line that starts at column 0, except lines that
+-- can only continue the line above (such as @| guard = ...@ or @, field@).
+chunks :: [Text] -> [[Text]]
+chunks = foldr add []
+  where
+    add l ((x : xs) : cs) | not (startsChunk x) = (l : x : xs) : cs
+    add l cs = [l] : cs
+    startsChunk x = case T.uncons x of
+      Nothing -> False
+      Just (c, _)
+        | isSpace c -> False
+        | c `elem` ("|,)]}" :: String) -> False
+        | otherwise -> firstWord x `notElem` ["then", "else", "of", "in", "where"]
+
+firstWord :: Text -> Text
+firstWord = T.takeWhile (\c -> isAlphaNum c || c == '_' || c == '\'') . T.stripStart
+
+-- | Classify a chunk of code. A chunk that starts with a declaration keyword,
+-- or has @=@ or @::@ outside brackets (before any @do@, @let@, @where@, @of@
+-- or lambda, after which they belong to something nested), is a
+-- declaration; one with @<-@ there is a statement; anything else is an
+-- expression. Chunks with Template Haskell splices or name quotes are taken
+-- to be declarations, which leaves them grouped as before.
+chunkKind :: Text -> ChunkKind
+chunkKind code = case tokens code of
+  [] -> Neutral
+  toks@(t0 : _)
+    | t0 `elem` declKeywords -> Declaration
+    | "$" `T.isPrefixOf` t0 -> Declaration
+    | "''" `elem` toks -> Declaration
+    | otherwise -> scan (0 :: Int) toks
+  where
+    scan _ [] = Standalone
+    scan d (t : ts)
+      | t `elem` ["(", "[", "{"] = scan (d + 1) ts
+      | t `elem` [")", "]", "}"] = scan (max 0 (d - 1)) ts
+      | d > 0 = scan d ts
+      | t `elem` ["=", "::"] = Declaration
+      | t == "<-" = Standalone
+      | t `elem` layoutStarts = Standalone
+      | otherwise = scan d ts
+    declKeywords =
+      [ "data", "type", "newtype", "class", "instance", "deriving", "default"
+      , "infix", "infixl", "infixr", "foreign", "pattern"
+      ]
+    layoutStarts = ["do", "mdo", "let", "where", "of", "\\", "rec"]
+
+-- | A rough Haskell tokenizer: identifiers, operators and brackets, with
+-- comments and string and character literals left out. A Template Haskell
+-- name quote (@''T@) gives the token @''@.
+tokens :: Text -> [Text]
+tokens t = case T.uncons t of
+  Nothing -> []
+  Just (c, r)
+    | "{-" `T.isPrefixOf` t -> tokens (skipBlockComment (1 :: Int) (T.drop 2 t))
+    | c == '"' -> tokens (skipString r)
+    | c == '\'' ->
+        if "'" `T.isPrefixOf` r
+          then "''" : tokens (T.drop 1 r)
+          else tokens (skipChar r)
+    | c `elem` ("([{}])" :: String) -> T.singleton c : tokens r
+    | isIdentStart c ->
+        let (w, rest) = T.span isIdent t in w : tokens rest
+    | isSymbol' c ->
+        let (op, rest) = T.span isSymbol' t
+         in if T.length op >= 2 && T.all (== '-') op
+              then tokens (T.dropWhile (/= '\n') rest)
+              else op : tokens rest
+    | otherwise -> tokens r
+  where
+    isIdentStart x = isAlpha x || x == '_'
+    isIdent x = isAlphaNum x || x == '_' || x == '\''
+    isSymbol' x = x `elem` ("!#$%&*+./<=>?@\\^|-~:" :: String)
+    skipString s = case T.uncons (T.dropWhile (\x -> x /= '"' && x /= '\\' && x /= '\n') s) of
+      Just ('\\', s') -> skipString (T.drop 1 s')
+      Just (_, s') -> s'
+      Nothing -> T.empty
+    -- after an opening quote: a character literal such as 'a' or '\n', or
+    -- a promoted constructor ('Just), whose name is then read as usual
+    skipChar s = case T.unpack (T.take 3 s) of
+      ['\\', _, _] -> T.drop 1 (T.dropWhile (/= '\'') (T.drop 2 s))
+      [_, '\''] -> T.drop 2 s
+      [_, '\'', _] -> T.drop 2 s
+      _ -> s
+    skipBlockComment depth s
+      | T.null s = T.empty
+      | "-}" `T.isPrefixOf` s = if depth <= 1 then T.drop 2 s else skipBlockComment (depth - 1) (T.drop 2 s)
+      | "{-" `T.isPrefixOf` s = skipBlockComment (depth + 1) (T.drop 2 s)
+      | otherwise = skipBlockComment depth (T.drop 1 s)
 
 ------------------------------------------------------------------------------
 -- Long output

@@ -189,6 +189,32 @@ prepareInputTests =
     , testCase "a :{ block between other input is kept as is" $
         prepareInput "import Data.Char\n:{\n1 +\n2\n:}\n:t ord"
           @?= [["import Data.Char"], [":{", "1 +", "2", ":}"], [":t ord"]]
+    , testCase "independent expressions are sent separately" $
+        prepareInput "double 2\ndouble 3\n:t double\nord 'a'\nlength \"x = y\""
+          @?= [["double 2"], ["double 3"], [":t double"], ["ord 'a'"], ["length \"x = y\""]]
+    , testCase "declarations stay together, expressions after them don't" $
+        prepareInput "f :: Int -> Int\nf x\n  | x > 0 = 1\n  | otherwise = 2\n\nf 3\nprint\n  (f 4)"
+          @?= [ [":{", "f :: Int -> Int", "f x", "  | x > 0 = 1", "  | otherwise = 2", ":}"]
+              , ["f 3"]
+              , [":{", "print", "  (f 4)", ":}"]
+              ]
+    , testCase "binds and lets are sent separately" $
+        prepareInput "x <- getLine\nlet y = length x\nprint y"
+          @?= [["x <- getLine"], ["let y = length x"], ["print y"]]
+    , testCase "a comment goes with the code after it" $
+        prepareInput "g = 1\n-- try it\ng + 1"
+          @?= [["g = 1"], [":{", "-- try it", "g + 1", ":}"]]
+    , testCase "a single multi-line expression is one unit" $
+        prepareInput "forM_ [1, 2] $ \\i -> do\n  let j = i\n  print j"
+          @?= [[":{", "forM_ [1, 2] $ \\i -> do", "  let j = i", "  print j", ":}"]]
+    , testCase "declarations without = or :: are not split off" $
+        map chunkKind ["data Void", "class C a", "instance C Int", "makeLenses ''Foo", "$(foo)", "deriving instance Show T"]
+          @?= replicate 6 Declaration
+    , testCase "chunkKind ignores = in strings, comments, brackets and nested blocks" $
+        map chunkKind ["x == y", "f \"=\" -- a = b", "P {a = 1}", "case x of\n  y -> let z = y in z", "'=' : []", "x' /= y"]
+          @?= replicate 6 Standalone
+    , testCase "chunkKind recognises comments and pragmas" $
+        map chunkKind ["-- just a comment", "{-# INLINE f #-}", "{- a\n -} "] @?= replicate 3 Neutral
     ]
 
 summarizeTests :: TestTree

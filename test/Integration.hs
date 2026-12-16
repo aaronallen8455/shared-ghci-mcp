@@ -70,6 +70,22 @@ tests =
   , test "sends imports, commands and code as separate inputs" $ \env ->
       (@?= "isUpper :: Char -> Bool\nTrue")
         =<< eval env "import Data.Char (isUpper)\n:t isUpper\nisUpper 'A'"
+  , test "sends independent expressions separately" $ \env ->
+      (@?= "8\n12") =<< eval env "quad :: Int -> Int\nquad x = x * 4\nquad 2\nquad 3"
+  , test "ghci_wait sends inputs that a timed-out command held back" $ \env -> do
+      out <- ok env "ghci_eval" ["command" .= ("Control.Concurrent.threadDelay 2000000 >> putStrLn \"first\"\nputStrLn \"second\"" :: Text), "timeout_seconds" .= (1 :: Int)]
+      assertContains "sends the 1 later input(s)" out
+      (@?= "first\nsecond") =<< ok env "ghci_wait" ["timeout_seconds" .= (30 :: Int)]
+  , test "a second server waits for the first one's command" $ \env ->
+      withServer (envDir env) $ \env2 -> do
+        out <- ok env "ghci_eval" ["command" .= ("Control.Concurrent.threadDelay 3000000 >> putStrLn \"one\"" :: Text), "timeout_seconds" .= (1 :: Int)]
+        assertContains "still running" out
+        failsWith env2 "ghci_eval" ["command" .= ("1+1" :: Text)] "Another agent (shared-ghci server, pid"
+        assertContains "state:   busy: another agent" =<< ok env2 "ghci_status" []
+        assertContains "GHCi is ready" =<< ok env2 "ghci_wait" ["timeout_seconds" .= (30 :: Int)]
+        (@?= "2") =<< eval env2 "1+1"
+        (@?= "one") =<< ok env "ghci_wait" ["timeout_seconds" .= (30 :: Int)]
+        (@?= "3") =<< eval env "1+2"
   , test "reload returns a long error in full" $ \env -> do
       TIO.writeFile (envDir env </> "Demo.hs") (demoSource <> badDefinition)
       out <- ok env "ghci_reload" []

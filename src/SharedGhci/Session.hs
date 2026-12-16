@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE MultiWayIf #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 -- | Driving a GHCi session that runs in tmux (started by @ghci-session@).
@@ -21,7 +22,7 @@ module SharedGhci.Session
 
 import Control.Concurrent (threadDelay)
 import Control.Exception
-import Control.Monad (when)
+import Control.Monad (unless, when)
 import qualified Data.ByteString as BS
 import Data.IORef
 import Data.List (dropWhileEnd)
@@ -31,13 +32,15 @@ import qualified Data.Text.IO as TIO
 import Data.Time (defaultTimeLocale, formatTime, getZonedTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import GHC.Clock (getMonotonicTime)
+import GHC.IO.Handle.Lock (LockMode (..), hTryLock)
 import SharedGhci.Output
 import System.Directory
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, (</>))
 import System.IO
-import System.Process (readProcessWithExitCode)
+import System.Process (getCurrentPid, readProcessWithExitCode)
+import Text.Read (readMaybe)
 
 newtype GhciError = GhciError Text
   deriving (Show)
@@ -68,6 +71,7 @@ data Pending = Pending
   , pLines :: !Int -- ^ input lines typed before the sentinel
   , pProbe :: !Bool
   , pLog :: FilePath
+  , pRest :: [[Text]] -- ^ input units still to send once this one finishes
   }
 
 data Session = Session
@@ -224,24 +228,27 @@ paneEcho st = do
 -- | Whether it is safe to type into GHCi.
 data Readiness
   = Ready
+  | OtherAgent Text -- ^ another shared-ghci server's command is running
   | Typed Text -- ^ someone has typed unsent input at the prompt
   | Busy -- ^ terminal echo is on: GHCi is running something
   | Unsure Text -- ^ the last line doesn't look like GHCi's prompt
 
 readiness :: Session -> State -> IO Readiness
 readiness sess st = do
+  other <- otherAgent st
   e <- paneEcho st
-  if e == Just True
-    then pure Busy
-    else do
-      mp <- readIORef (sPrompt sess)
-      t <- trailingLine <$> logTailBytes st 4096
-      pure $ case mp of
-        Just p | not (T.null p) -> case promptState p t of
-          AtPrompt -> Ready
-          TypedInput typed -> Typed typed
-          NotAtPrompt -> Unsure t
-        _ -> Ready -- prompt not learned yet
+  if
+    | Just who <- other -> pure (OtherAgent who)
+    | e == Just True -> pure Busy
+    | otherwise -> do
+        mp <- readIORef (sPrompt sess)
+        t <- trailingLine <$> logTailBytes st 4096
+        pure $ case mp of
+          Just p | not (T.null p) -> case promptState p t of
+            AtPrompt -> Ready
+            TypedInput typed -> Typed typed
+            NotAtPrompt -> Unsure t
+          _ -> Ready -- prompt not learned yet
 
 -- | Refuse to type unless GHCi is waiting at its prompt with nothing typed.
 requireReady :: Session -> State -> IO ()
@@ -253,6 +260,7 @@ requireReady sess st = do
         \without asking."
   case r of
     Ready -> pure ()
+    OtherAgent who -> throwG (otherAgentMessage who)
     Typed typed -> throwG (typedMessage typed)
     Busy ->
       throwG $
@@ -262,6 +270,11 @@ requireReady sess st = do
       throwG $
         "GHCi doesn't appear to be at its prompt; the last line of output is \""
           <> T.takeEnd 200 t <> "\"." <> advice
+
+otherAgentMessage :: Text -> Text
+otherAgentMessage who =
+  "Another agent (" <> who <> ") is running a command in this GHCi session. Wait \
+  \for it to finish (ghci_wait waits until GHCi is free), or ask the user."
 
 typedMessage :: Text -> Text
 typedMessage typed =
@@ -278,6 +291,77 @@ formatOutput st ls0 = do
   pure (summarizeOutput path ls)
 
 ------------------------------------------------------------------------------
+-- Several servers on one session
+--
+-- Each agent runs its own server process, and two of them may use the same
+-- session. Typing is done while holding an exclusive lock on
+-- @.shared-ghci/lock@, and the server that typed last records its pending
+-- sentinel in @.shared-ghci/owner@. Another server won't type until that
+-- sentinel's marker is in the log (or the owner has exited, or GHCi was
+-- restarted).
+
+-- | Run an action holding the session's lock. It is only held while
+-- checking readiness and typing, so waiting for it is brief.
+withSessionLock :: State -> IO a -> IO a
+withSessionLock st act =
+  withBinaryFile (stStateDir st </> "lock") ReadWriteMode $ \h -> acquire h (50 :: Int) >> act
+  where
+    acquire h k = do
+      got <- hTryLock h ExclusiveLock
+      unless got $ do
+        when (k <= 0) $ throwG "Timed out waiting for another shared-ghci server to finish typing into GHCi."
+        threadDelay 100000
+        acquire h (k - 1)
+
+ownerFile :: State -> FilePath
+ownerFile st = stStateDir st </> "owner"
+
+-- | Record that this process is waiting for sentinel @n@, typed when the log
+-- was @offset@ bytes long.
+writeOwner :: State -> Integer -> Integer -> IO ()
+writeOwner st offset n = do
+  pid <- getCurrentPid
+  let tmp = ownerFile st ++ ".tmp"
+  writeFile tmp (unwords [show pid, show offset, show n] ++ "\n")
+  renameFile tmp (ownerFile st)
+
+clearOwner :: State -> IO ()
+clearOwner st = void' (removeFile (ownerFile st))
+  where
+    void' a = either (\(_ :: IOException) -> ()) id <$> try a
+
+-- | If another server process is waiting for a command it sent, a
+-- description of it.
+otherAgent :: State -> IO (Maybe Text)
+otherAgent st = do
+  me <- getCurrentPid
+  r :: Either IOException BS.ByteString <- try (BS.readFile (ownerFile st))
+  case map T.unpack . T.words . decodeLenient <$> r of
+    Right [pidS, offS, nS]
+      | pidS /= show me
+      , Just (pid :: Integer) <- readMaybe pidS
+      , Just off <- readMaybe offS
+      , Just n <- readMaybe nS -> do
+          alive <- processAlive pid
+          size <- logSize st
+          if not alive || size < off
+            then pure Nothing
+            else do
+              dat <- readLog st off Nothing
+              let done =
+                    not (BS.null (snd (BS.breakSubstring (sentinelMarker n) dat)))
+                      || not (BS.null (snd (BS.breakSubstring "===== shared-ghci: restarted" dat)))
+              pure (if done then Nothing else Just ("shared-ghci server, pid " <> T.pack pidS))
+    _ -> pure Nothing
+  where
+    processAlive pid = do
+      res <- try (readProcessWithExitCode "kill" ["-0", show pid] "")
+      pure $ case res of
+        Right (ExitSuccess, _, _) -> True
+        Right _ -> False
+        Left (_ :: IOException) -> True
+
+------------------------------------------------------------------------------
 -- Commands
 
 nextSentinel :: Session -> IO Integer
@@ -290,12 +374,14 @@ pendingFor sess st = do
     Just p | pLog p == stLog st -> Just p
     _ -> Nothing
 
--- | Type @ls@ followed by a new sentinel, and record it as pending.
-startPending :: Session -> State -> [Text] -> Bool -> IO ()
-startPending sess st ls probe = do
+-- | Type @ls@ followed by a new sentinel, and record it as pending, with
+-- the units to send after it. Call while holding the session lock.
+startPending :: Session -> State -> [Text] -> Bool -> [[Text]] -> IO ()
+startPending sess st ls probe rest = do
   n <- nextSentinel sess
   size <- logSize st
-  writeIORef (sPending sess) (Just (Pending size n (length ls) probe (stLog st)))
+  writeIORef (sPending sess) (Just (Pending size n (length ls) probe (stLog st) rest))
+  writeOwner st size n
   typeLines st (ls ++ [sentinelCommand n])
 
 -- | Send GHCi input and wait up to @timeout@ seconds for its output.
@@ -312,55 +398,76 @@ sendCommand sess command timeout = do
             "An earlier command is still running. Use ghci_wait to keep waiting \
             \for it, or ghci_interrupt to cancel it."
     Nothing -> pure ()
-  requireReady sess st
-  let units = prepareInput command
-  when (null units) $ throwG "empty command"
+  (u0, rest0) <- case prepareInput command of
+    [] -> throwG "empty command"
+    u : us -> pure (u, us)
   deadline <- (+ timeout) <$> getMonotonicTime
   -- Each unit gets its own sentinel: GHCi echoes a line only when it reads
   -- it, so typing several units at once would interleave echoes and output.
-  let go acc [] = formatOutput st acc
-      go acc (u : rest) = do
-        startPending sess st u False
-        now <- getMonotonicTime
-        r <- awaitPending sess st (max 0 (deadline - now))
-        case r of
-          Right out -> go (acc ++ out) rest
-          Left partial -> do
-            out <- formatOutput st (acc ++ partial)
-            let unsent
-                  | null rest = ""
-                  | otherwise =
-                      "; " <> T.pack (show (length rest)) <> " later input(s) weren't sent: send them "
-                        <> "again once it finishes"
-            pure $
-              out <> "\n\n[still running after " <> showSecs timeout
-                <> "s: call ghci_wait to keep waiting, or ghci_interrupt to cancel" <> unsent <> "]"
-  go [] units
+  withSessionLock st $ do
+    requireReady sess st
+    startPending sess st u0 False rest0
+  snd <$> runUnits sess st timeout deadline []
 
--- | Wait for the pending sentinel. Returns whether it arrived, and the output.
+-- | Wait for the pending command, then send the units after it one at a
+-- time, until all have finished or @deadline@ passes. Returns whether
+-- everything finished, and the output (of the whole run so far, given
+-- earlier units' output @acc@).
+runUnits :: Session -> State -> Double -> Double -> [Text] -> IO (Bool, Text)
+runUnits sess st timeout deadline acc = do
+  p <- maybe (throwG "nothing is pending") pure =<< readIORef (sPending sess)
+  now <- getMonotonicTime
+  r <- awaitPending sess st (max 0 (deadline - now))
+  case r of
+    Left partial -> do
+      out <- formatOutput st (acc ++ partial)
+      let later = case length (pRest p) of
+            0 -> ""
+            k -> "; it also sends the " <> tshow k <> " later input(s) once this one finishes"
+      pure
+        ( False
+        , out <> "\n\n[still running after " <> showSecs timeout
+            <> "s: call ghci_wait to keep waiting, or ghci_interrupt to cancel" <> later <> "]"
+        )
+    Right out -> case pRest p of
+      [] -> (,) True <$> formatOutput st (acc ++ out)
+      u : rest -> do
+        -- GHCi is back at its prompt; only another server can be in the way
+        sent <- withSessionLock st $ do
+          other <- otherAgent st
+          case other of
+            Just who -> pure (Left who)
+            Nothing -> Right () <$ startPending sess st u False rest
+        case sent of
+          Right () -> runUnits sess st timeout deadline (acc ++ out)
+          Left who -> do
+            o <- formatOutput st (acc ++ out)
+            pure
+              ( True
+              , o <> "\n\n[" <> tshow (length rest + 1) <> " later input(s) weren't sent: another agent ("
+                  <> who <> ") started a command first. Send them again once it finishes.]"
+              )
+
+-- | Wait for the pending sentinel (and for a command, send its remaining
+-- units). Returns whether everything finished, and the output.
 waitPending :: Session -> State -> Double -> IO (Bool, Text)
 waitPending sess st timeout = do
   p <- maybe (throwG "nothing is pending") pure =<< readIORef (sPending sess)
-  r <- awaitPending sess st timeout
-  case r of
-    Right out
-      | pProbe p -> (,) True . ("GHCi is ready. Recent output:\n\n" <>) <$> logTail st 40
-      | otherwise -> (,) True <$> formatOutput st out
-    Left partial
-      | pProbe p -> do
+  if not (pProbe p)
+    then do
+      deadline <- (+ timeout) <$> getMonotonicTime
+      runUnits sess st timeout deadline []
+    else do
+      r <- awaitPending sess st timeout
+      case r of
+        Right _ -> (,) True . ("GHCi is ready. Recent output:\n\n" <>) <$> logTail st 40
+        Left _ -> do
           t <- logTail st 20
           pure
             ( False
             , "GHCi isn't ready after " <> showSecs timeout <> "s (still starting, "
                 <> "or busy). Call ghci_wait again to keep waiting. Recent output:\n\n"
                 <> t
-            )
-      | otherwise -> do
-          out <- formatOutput st partial
-          pure
-            ( False
-            , out <> "\n\n[still running after " <> showSecs timeout
-                <> "s: call ghci_wait to keep waiting, or ghci_interrupt to cancel]"
             )
 
 -- | Wait up to @timeout@ seconds for the pending sentinel. Gives the output
@@ -426,21 +533,28 @@ waitCmd sess timeout = do
             r <- readiness sess st
             case r of
               Typed typed -> throwG (typedMessage typed)
-              Busy -> do
-                now <- getMonotonicTime
-                if now >= deadline
-                  then do
-                    t <- logTail st 20
-                    pure $
-                      "GHCi is still busy after " <> showSecs timeout <> "s: it's running \
-                      \something (perhaps started by the user), or still starting up. \
-                      \Recent output:\n\n" <> t
-                  else requireRunning st >> threadDelay pollMicros >> loop
+              Busy -> keepWaiting "it's running something (perhaps started by the user), or still starting up"
+              OtherAgent who -> keepWaiting ("another agent (" <> who <> ") is running a command")
               _ -> do
                 -- At the prompt, or we can't tell (Unsure): a probe resyncs.
                 now <- getMonotonicTime
-                startPending sess st [] True
-                snd <$> waitPending sess st (max 1 (deadline - now))
+                started <- withSessionLock st $ do
+                  other <- otherAgent st
+                  case other of
+                    Just _ -> pure False
+                    Nothing -> True <$ startPending sess st [] True []
+                if started
+                  then snd <$> waitPending sess st (max 1 (deadline - now))
+                  else loop
+          keepWaiting why = do
+            now <- getMonotonicTime
+            if now >= deadline
+              then do
+                t <- logTail st 20
+                pure $
+                  "GHCi is still busy after " <> showSecs timeout <> "s: " <> why
+                    <> ". Recent output:\n\n" <> t
+              else requireRunning st >> threadDelay pollMicros >> loop
       loop
 
 -- | Send Ctrl-C, then a new sentinel to find out when GHCi is back at its
@@ -455,7 +569,7 @@ interrupt sess = do
   -- Output since the original command (if any) is included in the result.
   let base = case pend of
         Just old -> old
-        Nothing -> Pending size 0 0 False (stLog st)
+        Nothing -> Pending size 0 0 False (stLog st) []
       attempt :: Int -> IO Text
       attempt k = do
         tmuxOk st ["send-keys", "-t", paneTarget st, "C-c"]
@@ -463,8 +577,11 @@ interrupt sess = do
         -- Ctrl-C discards input GHCi hasn't read yet, including any earlier
         -- sentinel, so type a new one.
         n <- nextSentinel sess
-        writeIORef (sPending sess) (Just base {pSentinel = n})
-        typeLines st [sentinelCommand n]
+        -- units not yet sent are dropped
+        writeIORef (sPending sess) (Just base {pSentinel = n, pRest = []})
+        withSessionLock st $ do
+          writeOwner st (pOffset base) n
+          typeLines st [sentinelCommand n]
         (done, out) <- waitPending sess st (if k < 3 then 3 else 10)
         if done || k >= 3 then pure out else attempt (k + 1)
   attempt 1
@@ -482,6 +599,7 @@ restart sess timeout = do
         ++ " =====\n"
   writeIORef (sPending sess) Nothing
   writeIORef (sPrompt sess) Nothing
+  clearOwner st
   -- tmux 3.8 closes a pane's pipe-pane when its process exits, so if it is
   -- closed, reopen it under a placeholder process before GHCi starts.
   -- (pipe-pane -o would close a pipe that is still open.)
@@ -505,13 +623,18 @@ status sess n = do
       case pend of
         Just p
           | pProbe p -> pure "starting up, or busy (ghci_wait to keep waiting)"
-          | otherwise -> pure "running a command sent by the agent (ghci_wait to collect it)"
+          | otherwise ->
+              pure $
+                "running a command sent by the agent (ghci_wait to collect it"
+                  <> (if null (pRest p) then "" else "; " <> tshow (length (pRest p)) <> " more input(s) to send")
+                  <> ")"
         Nothing -> do
           r <- readiness sess st
           known <- maybe False (not . T.null) <$> readIORef (sPrompt sess)
           pure $ case r of
             Typed typed -> "someone has typed unsent input at the prompt: \"" <> typed <> "\""
             Busy -> "busy: GHCi is running something and isn't at its prompt"
+            OtherAgent who -> "busy: another agent (" <> who <> ") is running a command"
             Unsure _ -> "unknown: the last line doesn't look like GHCi's prompt (ghci_wait checks)"
             Ready
               | known -> "idle at the prompt"
@@ -534,6 +657,9 @@ showSecs d
   | otherwise = T.pack (show d)
   where
     r = round d :: Integer
+
+tshow :: Show a => a -> Text
+tshow = T.pack . show
 
 -- | Quote a string for sh.
 shellQuote :: String -> String
