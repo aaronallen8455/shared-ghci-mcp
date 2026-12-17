@@ -44,8 +44,20 @@ Sources:
 - `src/SharedGhci/Output.hs`: pure helpers (finding end markers, escape-code
   stripping, input preparation, shortening long output)
 
-The server finds the session by searching upward from Claude Code's working
-directory for `.shared-ghci/`. Set `SHARED_GHCI_DIR` to override.
+The server looks for `.shared-ghci/` in each of these directories and their
+parents, in order:
+
+1. `SHARED_GHCI_DIR`, if it is set (and then nowhere else).
+2. The agent's workspace folders, if the client reports them (MCP
+   "roots"). The server asks for them when it starts and again whenever
+   they change.
+3. The server's working directory, usually the directory the agent was
+   started in.
+
+If the tools say "No shared GHCi session found for <dir>", none of those is
+in the project: set `SHARED_GHCI_DIR` to the project root in the server's
+environment, e.g. with `--env SHARED_GHCI_DIR=/path/to/project` for
+`claude mcp add`.
 
 ## Usage
 

@@ -40,12 +40,14 @@ module SharedGhci.Output
   , tailLines
   , trimBlankLines
   , summarizeOutput
+    -- * Workspace folders
+  , fileUriPath
     -- * Utilities
   , lastN
   ) where
 
 import qualified Data.ByteString as BS
-import Data.Char (isAlpha, isAlphaNum, isDigit, isSpace)
+import Data.Char (digitToInt, isAlpha, isAlphaNum, isDigit, isHexDigit, isSpace)
 import Data.Foldable (toList)
 import Data.List (dropWhileEnd)
 import Data.Maybe (fromMaybe, listToMaybe)
@@ -490,6 +492,26 @@ summarizeOutput savedTo ls
           ++ lastN tailLines ls
   where
     n = length ls
+
+------------------------------------------------------------------------------
+-- Workspace folders
+
+-- | The local path a @file:@ URI (an MCP root) names, percent-decoded as
+-- UTF-8. Gives 'Nothing' for other schemes and for files on other hosts.
+fileUriPath :: Text -> Maybe FilePath
+fileUriPath uri = do
+  rest <- T.stripPrefix "file://" uri
+  let (host, path) = T.breakOn "/" rest
+  if (host == "" || host == "localhost") && not (T.null path)
+    then Just (T.unpack (decodeLenient (BS.pack (percentDecode (BS.unpack (encodeUtf8 path))))))
+    else Nothing
+  where
+    percentDecode (37 : a : b : xs)
+      | isHex a && isHex b = fromIntegral (hexVal a * 16 + hexVal b) : percentDecode xs
+    percentDecode (x : xs) = x : percentDecode xs
+    percentDecode [] = []
+    isHex = isHexDigit . toEnum . fromIntegral
+    hexVal = digitToInt . toEnum . fromIntegral
 
 ------------------------------------------------------------------------------
 -- Utilities

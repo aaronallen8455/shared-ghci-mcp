@@ -13,6 +13,7 @@ module SharedGhci.Session
   ( GhciError (..)
   , Session
   , newSession
+  , setRoots
   , sendCommand
   , waitCmd
   , interrupt
@@ -81,6 +82,8 @@ data Session = Session
   , sPrompt :: IORef (Maybe Text)
   -- ^ last line of the prompt GHCi showed after our latest sentinel
   , sNextSentinel :: IORef Integer
+  , sRoots :: IORef [FilePath]
+  -- ^ the client's workspace folders (MCP roots), searched for the session
   }
 
 -- | Sentinel numbers start from the current time, so markers left in the log
@@ -88,7 +91,11 @@ data Session = Session
 newSession :: IO Session
 newSession = do
   t <- getPOSIXTime
-  Session <$> newIORef Nothing <*> newIORef Nothing <*> newIORef (floor (t * 1000) * 1000)
+  Session <$> newIORef Nothing <*> newIORef Nothing <*> newIORef (floor (t * 1000) * 1000) <*> newIORef []
+
+-- | Record the client's workspace folders.
+setRoots :: Session -> [FilePath] -> IO ()
+setRoots sess = writeIORef (sRoots sess)
 
 pollMicros :: Int
 pollMicros = 100000
@@ -99,27 +106,34 @@ pollMicros = 100000
 stateDirName :: FilePath
 stateDirName = ".shared-ghci"
 
-loadState :: IO State
-loadState = do
+-- | Find and read the session's state file. The search starts from
+-- @SHARED_GHCI_DIR@ if it is set; otherwise from each of the client's
+-- workspace folders, then the server's working directory. From each start
+-- it goes upward through the parent directories.
+loadState :: Session -> IO State
+loadState sess = do
   env <- lookupEnv "SHARED_GHCI_DIR"
-  start <- case env of
-    Just d | not (null d) -> pure d
-    _ -> getCurrentDirectory
+  roots <- readIORef (sRoots sess)
+  cwd <- getCurrentDirectory
+  starts <- mapM makeAbsolute $ case env of
+    Just d | not (null d) -> [d]
+    _ -> roots ++ [cwd]
   let walk d = do
         let f = d </> stateDirName </> "state"
         exists <- doesFileExist f
         if exists
-          then pure (d, f)
+          then pure (Just (d, f))
           else do
             let p = takeDirectory d
-            if p == d
-              then
-                throwG $
-                  "No shared GHCi session found for " <> T.pack start
-                    <> ". Ask the user to run `ghci-session start` (or "
-                    <> "`ghci-session start -- <repl command>`) in the project root."
-              else walk p
-  (dir, file) <- walk =<< makeAbsolute start
+            if p == d then pure Nothing else walk p
+      firstFound [] =
+        throwG $
+          "No shared GHCi session found for " <> T.intercalate ", " (map T.pack (dedupe starts))
+            <> ". Ask the user to run `ghci-session start` (or "
+            <> "`ghci-session start -- <repl command>`) in the project root."
+      firstFound (d : ds) = maybe (firstFound ds) pure =<< walk d
+      dedupe = foldr (\x acc -> x : filter (/= x) acc) []
+  (dir, file) <- firstFound starts
   txt <- decodeLenient <$> BS.readFile file
   let kvs = [(k, T.drop 1 v) | l <- T.lines txt, let (k, v) = T.breakOn "=" l, not (T.null v)]
       get k = maybe "" T.unpack (lookup k kvs)
@@ -389,7 +403,7 @@ startPending sess st ls probe rest label = do
 -- | Send GHCi input and wait up to @timeout@ seconds for its output.
 sendCommand :: Session -> Text -> Double -> IO Text
 sendCommand sess command timeout = do
-  st <- loadState
+  st <- loadState sess
   requireRunning st
   pend <- pendingFor sess st
   case pend of
@@ -521,7 +535,7 @@ awaitPending sess st timeout = do
 -- running), then by sending a sentinel and waiting for it.
 waitCmd :: Session -> Double -> IO Text
 waitCmd sess timeout = do
-  st <- loadState
+  st <- loadState sess
   requireRunning st
   pend <- pendingFor sess st
   case pend of
@@ -564,7 +578,7 @@ waitCmd sess timeout = do
 -- evaluation carries on), so if the sentinel doesn't come back, try again.
 interrupt :: Session -> IO Text
 interrupt sess = do
-  st <- loadState
+  st <- loadState sess
   requireRunning st
   pend <- pendingFor sess st
   size <- logSize st
@@ -590,7 +604,7 @@ interrupt sess = do
 
 restart :: Session -> Double -> IO Text
 restart sess timeout = do
-  st <- loadState
+  st <- loadState sess
   ps <- paneState st
   when (ps == Missing) $ requireRunning st
   now <- getZonedTime
@@ -615,7 +629,7 @@ restart sess timeout = do
 
 status :: Session -> Int -> IO Text
 status sess n = do
-  st <- loadState
+  st <- loadState sess
   ps <- paneState st
   stateLine <- case ps of
     Dead -> pure "GHCi has EXITED"

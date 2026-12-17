@@ -22,6 +22,7 @@ main =
       , cleanTests
       , prepareInputTests
       , summarizeTests
+      , fileUriTests
       ]
 
 sentinelTests :: TestTree
@@ -249,6 +250,20 @@ summarizeTests =
     ]
   where
     numbered n = map (T.pack . show) [1 .. n :: Int]
+
+fileUriTests :: TestTree
+fileUriTests =
+  testGroup
+    "fileUriPath"
+    [ testCase "a plain file URI" $
+        fileUriPath "file:///Users/me/project" @?= Just "/Users/me/project"
+    , testCase "percent-encoded characters, including UTF-8" $
+        fileUriPath "file:///home/me/My%20Proj%C3%A9t" @?= Just "/home/me/My Proj\233t"
+    , testCase "localhost is this machine" $
+        fileUriPath "file://localhost/srv/x" @?= Just "/srv/x"
+    , testCase "other hosts and schemes are not local paths" $
+        map fileUriPath ["file://server/share", "https://example.com/x", "/plain/path"] @?= [Nothing, Nothing, Nothing]
+    ]
 
 -- | Test logs are written as text and encoded the way a terminal would.
 enc :: Text -> BS.ByteString

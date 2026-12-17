@@ -7,13 +7,16 @@
 module Main (main) where
 
 import Control.Exception
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import Data.Aeson
 import Data.Aeson.Types (Parser, parseEither)
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
+import Data.IORef
+import Data.Maybe (isJust, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
+import SharedGhci.Output (fileUriPath)
 import SharedGhci.Session
 import System.IO
 
@@ -22,18 +25,30 @@ main = do
   hSetBinaryMode stdin True
   hSetBinaryMode stdout True
   hSetEncoding stderr utf8
-  sess <- newSession
+  srv <- Server <$> newSession <*> newIORef False <*> newIORef 0 <*> newIORef Nothing
   let loop = do
         eof <- isEOF
         unless eof $ do
           line <- BC.hGetLine stdin
-          unless (BC.all (`elem` (" \t\r" :: String)) line) $ do
-            resp <- case eitherDecodeStrict line of
-              Left _ -> pure (Just (errorResp Null (-32700) "parse error"))
-              Right req -> handleRequest sess req
-            mapM_ (\r -> BL.hPut stdout (encode r <> "\n") >> hFlush stdout) resp
+          unless (BC.all (`elem` (" \t\r" :: String)) line) $
+            case eitherDecodeStrict line of
+              Left _ -> send (errorResp Null (-32700) "parse error")
+              Right v -> handleMessage srv v
           loop
   loop
+
+-- | Write one JSON-RPC message to the client.
+send :: Value -> IO ()
+send v = BL.hPut stdout (encode v <> "\n") >> hFlush stdout
+
+data Server = Server
+  { svSession :: Session
+  , svRootsSupported :: IORef Bool
+  -- ^ the client said in initialize that it can list its workspace folders
+  , svNextId :: IORef Int
+  , svRootsRequest :: IORef (Maybe Value)
+  -- ^ id of our latest roots/list request, while it is unanswered
+  }
 
 -- | id (absent for notifications), method, params
 data Request = Request (Maybe Value) Text Object
@@ -42,10 +57,54 @@ instance FromJSON Request where
   parseJSON = withObject "JSON-RPC request" $ \o ->
     Request <$> o .:? "id" <*> o .: "method" <*> o .:? "params" .!= mempty
 
-handleRequest :: Session -> Request -> IO (Maybe Value)
-handleRequest _ (Request Nothing _ _) = pure Nothing
-handleRequest sess (Request (Just mid) method params) = Just <$> case method of
-  "initialize" ->
+-- | A request or notification from the client, or its response to one of
+-- ours.
+handleMessage :: Server -> Value -> IO ()
+handleMessage srv v = case v of
+  Object o
+    | isJust (lookupKey "method" o) -> case fromJSON v of
+        Success req -> mapM_ send =<< handleRequest srv req
+        Error _ -> send (errorResp (idOf o) (-32600) "invalid request")
+    | Just rid <- lookupKey "id" o -> handleResponse srv rid o
+    | otherwise -> send (errorResp Null (-32600) "invalid request")
+  _ -> send (errorResp Null (-32600) "invalid request")
+  where
+    lookupKey k o = either (const Nothing) id (parseIn (o .:? k :: Parser (Maybe Value)))
+    idOf o = maybe Null id (lookupKey "id" o)
+
+-- | Ask the client for its workspace folders (MCP roots), if it can list
+-- them. The answer arrives later, in 'handleResponse'.
+requestRoots :: Server -> IO ()
+requestRoots srv = do
+  supported <- readIORef (svRootsSupported srv)
+  when supported $ do
+    n <- atomicModifyIORef' (svNextId srv) (\i -> (i + 1, i))
+    let rid = String ("shared-ghci-roots-" <> T.pack (show n))
+    writeIORef (svRootsRequest srv) (Just rid)
+    send (object ["jsonrpc" .= ("2.0" :: Text), "id" .= rid, "method" .= ("roots/list" :: Text)])
+
+handleResponse :: Server -> Value -> Object -> IO ()
+handleResponse srv rid o = do
+  pending <- readIORef (svRootsRequest srv)
+  when (pending == Just rid) $ do
+    writeIORef (svRootsRequest srv) Nothing
+    -- an error leaves the folders as they were
+    case parseIn (o .: "result" >>= (.: "roots") >>= mapM (withObject "root" (.: "uri"))) of
+      Right uris -> setRoots (svSession srv) (mapMaybe fileUriPath uris)
+      Left _ -> pure ()
+
+handleRequest :: Server -> Request -> IO (Maybe Value)
+handleRequest srv (Request Nothing method _) = do
+  case method of
+    "notifications/initialized" -> requestRoots srv
+    "notifications/roots/list_changed" -> requestRoots srv
+    _ -> pure ()
+  pure Nothing
+handleRequest srv (Request (Just mid) method params) = Just <$> case method of
+  "initialize" -> do
+    writeIORef (svRootsSupported srv) . either (const False) id . parseIn $ do
+      caps <- params .:? "capabilities" .!= mempty
+      isJust <$> (caps .:? "roots" :: Parser (Maybe Value))
     pure . ok mid $
       object
         [ "protocolVersion" .= either (const defaultVersion) id (parseIn (params .:? "protocolVersion" .!= defaultVersion))
@@ -63,7 +122,7 @@ handleRequest sess (Request (Just mid) method params) = Just <$> case method of
     r <- try . try $ do
       (name, args) <- either (throwIO . GhciError . T.pack) pure . parseIn $
         (,) <$> params .: "name" <*> params .:? "arguments" .!= mempty
-      evaluate =<< callTool sess name args
+      evaluate =<< callTool (svSession srv) name args
     let (txt, isErr) = case r of
           Right (Right t) -> (t, False)
           Right (Left (GhciError e)) -> (e, True)

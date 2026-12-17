@@ -196,6 +196,26 @@ tests =
       (@?= "(no output)") =<< eval env ":set prompt-function \\mods n -> return (show n ++ unwords mods ++ \" $ \")"
       (@?= "8") =<< eval env "double 4"
       (@?= "(no output)") =<< eval env ":set prompt \"my-prompt> \""
+  , test "finds the session in the client's workspace folder" $ \env -> do
+      tmp <- getCanonicalTemporaryDirectory
+      bracket (createTempDirectory tmp "elsewhere") removeDirectoryRecursive $ \dir ->
+        bracket (startServerWith (object ["roots" .= object ["listChanged" .= True]]) dir) stopServer $ \env2 -> do
+          let answerRoots :: [Text] -> IO ()
+              answerRoots paths = do
+                req <- readResponse env2
+                let field k = parseMaybe (withObject "request" (.: k)) req :: Maybe Value
+                field "method" @?= Just (String "roots/list")
+                sendLine env2 . encode $
+                  object
+                    [ "jsonrpc" .= ("2.0" :: Text)
+                    , "id" .= field "id"
+                    , "result" .= object ["roots" .= [object ["uri" .= ("file://" <> p), "name" .= ("project" :: Text)] | p <- paths]]
+                    ]
+          answerRoots [T.pack (envDir env)]
+          (@?= "42") =<< eval env2 "double 21"
+          sendLine env2 (encode (object ["jsonrpc" .= ("2.0" :: Text), "method" .= ("notifications/roots/list_changed" :: Text)]))
+          answerRoots []
+          failsWith env2 "ghci_status" [] "No shared GHCi session found"
   , test "explains when there is no session" $ \_ -> do
       tmp <- getCanonicalTemporaryDirectory
       bracket (createTempDirectory tmp "no-session") removeDirectoryRecursive $ \dir ->
@@ -302,7 +322,11 @@ withServer dir = bracket (startServer dir) stopServer
 
 -- | Start the server in @dir@ and complete the MCP handshake.
 startServer :: FilePath -> IO Env
-startServer dir = do
+startServer = startServerWith (object [])
+
+-- | Start the server, telling it the client has these capabilities.
+startServerWith :: Value -> FilePath -> IO Env
+startServerWith caps dir = do
   exe <- findServer
   (Just hin, Just hout, _, ph) <-
     createProcess (proc exe []) {cwd = Just dir, std_in = CreatePipe, std_out = CreatePipe}
@@ -313,7 +337,7 @@ startServer dir = do
   r <- rpc env "initialize" $
     object
       [ "protocolVersion" .= ("2025-06-18" :: Text)
-      , "capabilities" .= object []
+      , "capabilities" .= caps
       , "clientInfo" .= object ["name" .= ("test" :: Text), "version" .= ("0" :: Text)]
       ]
   unless (isResult r) $ assertFailure ("initialize failed: " ++ show r)
