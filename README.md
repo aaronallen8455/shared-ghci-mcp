@@ -32,17 +32,56 @@ cabal install --installdir="$HOME/.local/bin" --install-method=copy --overwrite-
 
 # 2. Put the launcher on your PATH
 ln -s "$PWD/bin/ghci-session" ~/.local/bin/ghci-session
+```
 
-# 3. Register the MCP server with Claude Code for all projects
+Then register the MCP server with your agent: Claude Code, GitHub Copilot,
+or both.
+
+### Claude Code
+
+```sh
 claude mcp add --scope user shared-ghci -- "$HOME/.local/bin/shared-ghci-mcp"
 ```
 
-Sources:
+### GitHub Copilot (CLI and VS Code)
 
-- `app/Main.hs`: the MCP server (JSON-RPC over stdio, using aeson)
-- `src/SharedGhci/Session.hs`: driving tmux and reading the log
-- `src/SharedGhci/Output.hs`: pure helpers (finding end markers, escape-code
-  stripping, input preparation, shortening long output)
+Copilot CLI and Copilot in VS Code share a user-level MCP configuration,
+`~/.copilot/mcp-config.json` (`$COPILOT_HOME/mcp-config.json` if
+`COPILOT_HOME` is set), so registering the server once makes it available in
+both, for all projects.
+
+With Copilot CLI installed:
+
+```sh
+copilot mcp add shared-ghci -- "$HOME/.local/bin/shared-ghci-mcp"
+```
+
+Or in VS Code, run **MCP: Add Server** from the Command Palette, choose
+**Command (stdio)**, enter the full path to `shared-ghci-mcp` (e.g.
+`/Users/you/.local/bin/shared-ghci-mcp`), name it `shared-ghci`, and choose
+**Copilot Global**.
+
+Or edit `~/.copilot/mcp-config.json` yourself:
+
+```json
+{
+  "mcpServers": {
+    "shared-ghci": {
+      "type": "stdio",
+      "command": "/Users/you/.local/bin/shared-ghci-mcp",
+      "args": [],
+      "tools": ["*"]
+    }
+  }
+}
+```
+
+To register it for one project only, put the same `mcpServers` entry in
+`.mcp.json` at the project root. Copilot CLI loads it once you trust the
+folder. VS Code reads it too, and offers it in **MCP: Add Server** when
+`chat.mcp.workspaceRootConfig.enabled` is on.
+
+### Finding the session
 
 The server looks for `.shared-ghci/` in each of these directories and their
 parents, in order:
@@ -57,7 +96,15 @@ parents, in order:
 If the tools say "No shared GHCi session found for <dir>", none of those is
 in the project: set `SHARED_GHCI_DIR` to the project root in the server's
 environment, e.g. with `--env SHARED_GHCI_DIR=/path/to/project` for
-`claude mcp add`.
+`claude mcp add` or `copilot mcp add`, or an `"env"` object in the JSON
+configuration.
+
+### Sources
+
+- `app/Main.hs`: the MCP server (JSON-RPC over stdio, using aeson)
+- `src/SharedGhci/Session.hs`: driving tmux and reading the log
+- `src/SharedGhci/Output.hs`: pure helpers (finding end markers, escape-code
+  stripping, input preparation, shortening long output)
 
 ## Usage
 
@@ -118,7 +165,8 @@ GHCi in Docker:
   GHCi needs one inside the container too.
 - Compiler errors show paths as the container sees them (e.g.
   `/app/src/Foo.hs`). If the project is mounted somewhere other than its host
-  path, tell the agent how to map them, for example in `CLAUDE.md`.
+  path, tell the agent how to map them, for example in `CLAUDE.md` or
+  `.github/copilot-instructions.md`.
 
 ## Agent tools
 
@@ -146,7 +194,8 @@ out partway, `ghci_wait` sends the rest once the current input finishes.
 Output longer than 400 lines is shortened to the first 300 and last 60 lines.
 The full text goes to `.shared-ghci/last-output.txt`.
 
-You may want to add this to a project's `CLAUDE.md`:
+You may want to add this to a project's `CLAUDE.md` (Claude Code) or
+`.github/copilot-instructions.md` (Copilot):
 
 > After editing Haskell sources, use the `ghci_reload` tool for compiler
 > feedback instead of running `cabal build`. Use `ghci_eval` with `:t` and
