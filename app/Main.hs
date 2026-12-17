@@ -126,7 +126,8 @@ tools =
       \`:load File.hs`, `:set -XFoo`. Several inputs can go in one call: \
       \imports, `:` commands, expressions and binds (`x <- ...`, `let ...`) at \
       \the start of a line are each sent on their own, in order, and consecutive \
-      \declarations are sent together wrapped in :{ :}. If the call times out, \
+      \declarations are sent together wrapped in :{ :}. Each input's output then \
+      \starts with a `>>> input` line. If the call times out, \
       \ghci_wait sends any inputs not yet sent. A human may be watching or using the same session, so don't \
       \run commands that take over the terminal for a long time without reason. \
       \Refuses while GHCi isn't at its prompt (e.g. the user is running :main); \

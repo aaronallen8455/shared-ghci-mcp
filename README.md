@@ -126,8 +126,10 @@ lines continue the line above. Consecutive declarations (a signature and its
 equations, data types, instances) are sent together, wrapped in `:{ :}`. A
 line counts as a declaration if it starts with a keyword such as `data` or
 `instance`, or has `=` or `::` outside brackets; Template Haskell splices are
-kept with the declarations around them. If the command times out partway,
-`ghci_wait` sends the rest once the current input finishes.
+kept with the declarations around them. When a call is sent as several
+inputs, each input's output starts with a `>>> ` line showing that input (its
+first line), and inputs with no output are left out. If the command times
+out partway, `ghci_wait` sends the rest once the current input finishes.
 
 Output longer than 400 lines is shortened to the first 300 and last 60 lines.
 The full text goes to `.shared-ghci/last-output.txt`.

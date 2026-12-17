@@ -72,6 +72,8 @@ data Pending = Pending
   , pProbe :: !Bool
   , pLog :: FilePath
   , pRest :: [[Text]] -- ^ input units still to send once this one finishes
+  , pLabel :: Maybe Text
+  -- ^ shown before this unit's output, when the command has several units
   }
 
 data Session = Session
@@ -376,11 +378,11 @@ pendingFor sess st = do
 
 -- | Type @ls@ followed by a new sentinel, and record it as pending, with
 -- the units to send after it. Call while holding the session lock.
-startPending :: Session -> State -> [Text] -> Bool -> [[Text]] -> IO ()
-startPending sess st ls probe rest = do
+startPending :: Session -> State -> [Text] -> Bool -> [[Text]] -> Maybe Text -> IO ()
+startPending sess st ls probe rest label = do
   n <- nextSentinel sess
   size <- logSize st
-  writeIORef (sPending sess) (Just (Pending size n (length ls) probe (stLog st) rest))
+  writeIORef (sPending sess) (Just (Pending size n (length ls) probe (stLog st) rest label))
   writeOwner st size n
   typeLines st (ls ++ [sentinelCommand n])
 
@@ -406,7 +408,7 @@ sendCommand sess command timeout = do
   -- it, so typing several units at once would interleave echoes and output.
   withSessionLock st $ do
     requireReady sess st
-    startPending sess st u0 False rest0
+    startPending sess st u0 False rest0 (if null rest0 then Nothing else Just (unitLabel u0))
   snd <$> runUnits sess st timeout deadline []
 
 -- | Wait for the pending command, then send the units after it one at a
@@ -420,7 +422,7 @@ runUnits sess st timeout deadline acc = do
   r <- awaitPending sess st (max 0 (deadline - now))
   case r of
     Left partial -> do
-      out <- formatOutput st (acc ++ partial)
+      out <- formatOutput st (labelOutput (pLabel p) acc partial)
       let later = case length (pRest p) of
             0 -> ""
             k -> "; it also sends the " <> tshow k <> " later input(s) once this one finishes"
@@ -429,19 +431,19 @@ runUnits sess st timeout deadline acc = do
         , out <> "\n\n[still running after " <> showSecs timeout
             <> "s: call ghci_wait to keep waiting, or ghci_interrupt to cancel" <> later <> "]"
         )
-    Right out -> case pRest p of
-      [] -> (,) True <$> formatOutput st (acc ++ out)
+    Right out0 -> let out = labelOutput (pLabel p) acc out0 in case pRest p of
+      [] -> (,) True <$> formatOutput st out
       u : rest -> do
         -- GHCi is back at its prompt; only another server can be in the way
         sent <- withSessionLock st $ do
           other <- otherAgent st
           case other of
             Just who -> pure (Left who)
-            Nothing -> Right () <$ startPending sess st u False rest
+            Nothing -> Right () <$ startPending sess st u False rest (unitLabel u <$ pLabel p)
         case sent of
-          Right () -> runUnits sess st timeout deadline (acc ++ out)
+          Right () -> runUnits sess st timeout deadline out
           Left who -> do
-            o <- formatOutput st (acc ++ out)
+            o <- formatOutput st out
             pure
               ( True
               , o <> "\n\n[" <> tshow (length rest + 1) <> " later input(s) weren't sent: another agent ("
@@ -542,7 +544,7 @@ waitCmd sess timeout = do
                   other <- otherAgent st
                   case other of
                     Just _ -> pure False
-                    Nothing -> True <$ startPending sess st [] True []
+                    Nothing -> True <$ startPending sess st [] True [] Nothing
                 if started
                   then snd <$> waitPending sess st (max 1 (deadline - now))
                   else loop
@@ -569,7 +571,7 @@ interrupt sess = do
   -- Output since the original command (if any) is included in the result.
   let base = case pend of
         Just old -> old
-        Nothing -> Pending size 0 0 False (stLog st) []
+        Nothing -> Pending size 0 0 False (stLog st) [] Nothing
       attempt :: Int -> IO Text
       attempt k = do
         tmuxOk st ["send-keys", "-t", paneTarget st, "C-c"]

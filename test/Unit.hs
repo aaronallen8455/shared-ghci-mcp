@@ -213,6 +213,14 @@ prepareInputTests =
     , testCase "chunkKind ignores = in strings, comments, brackets and nested blocks" $
         map chunkKind ["x == y", "f \"=\" -- a = b", "P {a = 1}", "case x of\n  y -> let z = y in z", "'=' : []", "x' /= y"]
           @?= replicate 6 Standalone
+    , testCase "unitLabel shows the first line of a unit" $
+        map unitLabel [["quad 2"], [":{", "f :: Int", "f = 1", ":}"], [":{", "", "  g", ":}"]]
+          @?= [">>> quad 2", ">>> f :: Int ...", ">>> g"]
+    , testCase "labelOutput separates units and leaves out empty ones" $
+        foldl (\acc (l, o) -> labelOutput (Just l) acc o) [] [("> a", ["1", ""]), ("> b", ["", ""]), ("> c", ["3"])]
+          @?= ["> a", "1", "", "> c", "3"]
+    , testCase "labelOutput without a label just appends" $
+        labelOutput Nothing ["x"] ["y", ""] @?= ["x", "y", ""]
     , testCase "chunkKind recognises comments and pragmas" $
         map chunkKind ["-- just a comment", "{-# INLINE f #-}", "{- a\n -} "] @?= replicate 3 Neutral
     ]

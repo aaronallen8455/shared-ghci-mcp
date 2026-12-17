@@ -30,6 +30,8 @@ module SharedGhci.Output
   , renderLine
     -- * Input
   , prepareInput
+  , unitLabel
+  , labelOutput
   , ChunkKind (..)
   , chunkKind
     -- * Long output
@@ -322,6 +324,24 @@ prepareInput command = filter (not . null) (map finish (units ls))
     startsUnit x = isOpen x || standalone x
     continues x = blank x || maybe False (isSpace . fst) (T.uncons x)
     blank = T.all isSpace
+
+-- | A short label for a unit, shown before its output when a command is
+-- sent as several units: its first line (inside @:{ :}@), with @...@ if
+-- there is more.
+unitLabel :: [Text] -> Text
+unitLabel u = case filter (not . T.all isSpace) (filter (\l -> T.strip l `notElem` [":{", ":}"]) u) of
+  [] -> T.empty
+  [l] -> ">>> " <> T.strip l
+  l : _ -> ">>> " <> T.strip l <> " ..."
+
+-- | Add one unit's output to the output so far, after its label (if any)
+-- and a blank line separating it from earlier units. Units with no output
+-- are left out when labelled.
+labelOutput :: Maybe Text -> [Text] -> [Text] -> [Text]
+labelOutput Nothing acc out = acc ++ out
+labelOutput (Just label) acc out = case trimBlankLines out of
+  [] -> acc
+  out' -> acc ++ ["" | not (null acc)] ++ [label] ++ out'
 
 -- | What a chunk of code (a line at column 0 and its indented
 -- continuation lines) is, judged by a rough look at its tokens.

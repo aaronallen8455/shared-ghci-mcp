@@ -68,14 +68,20 @@ tests =
       (@?= "(no output)") =<< eval env "triple :: Int -> Int\ntriple x =\n\tx * 3"
       (@?= "15") =<< eval env "triple 5"
   , test "sends imports, commands and code as separate inputs" $ \env ->
-      (@?= "isUpper :: Char -> Bool\nTrue")
+      (@?= ">>> :t isUpper\nisUpper :: Char -> Bool\n\n>>> isUpper 'A'\nTrue")
         =<< eval env "import Data.Char (isUpper)\n:t isUpper\nisUpper 'A'"
   , test "sends independent expressions separately" $ \env ->
-      (@?= "8\n12") =<< eval env "quad :: Int -> Int\nquad x = x * 4\nquad 2\nquad 3"
+      (@?= ">>> quad 2\n8\n\n>>> quad 3\n12") =<< eval env "quad :: Int -> Int\nquad x = x * 4\nquad 2\nquad 3"
+  , test "labels an error with the input that caused it" $ \env -> do
+      out <- eval env "quad 1\nquad True\nquad 5"
+      assertContains ">>> quad 1\n4\n\n>>> quad True\n" out
+      assertContains "Couldn't match" out
+      assertContains "\n\n>>> quad 5\n20" out
   , test "ghci_wait sends inputs that a timed-out command held back" $ \env -> do
       out <- ok env "ghci_eval" ["command" .= ("Control.Concurrent.threadDelay 2000000 >> putStrLn \"first\"\nputStrLn \"second\"" :: Text), "timeout_seconds" .= (1 :: Int)]
       assertContains "sends the 1 later input(s)" out
-      (@?= "first\nsecond") =<< ok env "ghci_wait" ["timeout_seconds" .= (30 :: Int)]
+      (@?= ">>> Control.Concurrent.threadDelay 2000000 >> putStrLn \"first\"\nfirst\n\n>>> putStrLn \"second\"\nsecond")
+        =<< ok env "ghci_wait" ["timeout_seconds" .= (30 :: Int)]
   , test "a second server waits for the first one's command" $ \env ->
       withServer (envDir env) $ \env2 -> do
         out <- ok env "ghci_eval" ["command" .= ("Control.Concurrent.threadDelay 3000000 >> putStrLn \"one\"" :: Text), "timeout_seconds" .= (1 :: Int)]
