@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# The integration tests drive a real GHCi in tmux. tmux releases have changed
+# what the pane's output looks like (3.6) and how pipe-pane behaves when GHCi
+# exits (3.8), so they run against several versions.
+jobs:
+  test:
+    name: ${{ matrix.os }} / tmux ${{ matrix.tmux }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, tmux: "3.3a" }
+          - { os: ubuntu-latest, tmux: "3.6a" }
+          - { os: ubuntu-latest, tmux: "3.8a" }
+          - { os: macos-latest, tmux: homebrew }
+    env:
+      # tmux replaces non-ASCII output with _ unless the locale is UTF-8
+      LANG: ${{ startsWith(matrix.os, 'macos') && 'en_US.UTF-8' || 'C.UTF-8' }}
+      LC_ALL: ${{ startsWith(matrix.os, 'macos') && 'en_US.UTF-8' || 'C.UTF-8' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache tmux build
+        if: matrix.tmux != 'homebrew'
+        id: tmux-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/tmux
+          key: tmux-${{ runner.os }}-${{ matrix.tmux }}
+
+      # needed to build tmux, and to run a cached build
+      - name: Install tmux's dependencies
+        if: matrix.tmux != 'homebrew'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libevent-dev libncurses-dev bison pkg-config
+
+      - name: Build tmux ${{ matrix.tmux }}
+        if: matrix.tmux != 'homebrew' && steps.tmux-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://github.com/tmux/tmux/releases/download/${{ matrix.tmux }}/tmux-${{ matrix.tmux }}.tar.gz" | tar xz
+          cd "tmux-${{ matrix.tmux }}"
+          ./configure --prefix="$HOME/tmux"
+          make -j"$(nproc)"
+          make install
+
+      - name: Use tmux ${{ matrix.tmux }}
+        if: matrix.tmux != 'homebrew'
+        run: echo "SHARED_GHCI_TMUX=$HOME/tmux/bin/tmux" >> "$GITHUB_ENV"
+
+      - name: Install tmux (Homebrew)
+        if: matrix.tmux == 'homebrew'
+        run: |
+          brew install tmux
+          echo "SHARED_GHCI_TMUX=$(brew --prefix)/bin/tmux" >> "$GITHUB_ENV"
+
+      # The integration suite skips itself when it finds no tmux; make sure
+      # it will find the intended one.
+      - name: Check tmux version
+        run: |
+          "$SHARED_GHCI_TMUX" -V
+          if [[ "${{ matrix.tmux }}" != homebrew ]]; then
+            test "$("$SHARED_GHCI_TMUX" -V)" = "tmux ${{ matrix.tmux }}"
+          fi
+
+      - uses: haskell-actions/setup@v2
+        id: setup
+        with:
+          ghc-version: "9.10"
+          cabal-version: latest
+
+      - name: Configure
+        run: cabal configure --enable-tests
+
+      - name: Cache cabal store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.setup.outputs.cabal-store }}
+          key: cabal-${{ runner.os }}-ghc-${{ steps.setup.outputs.ghc-version }}-${{ hashFiles('**/*.cabal') }}
+          restore-keys: cabal-${{ runner.os }}-ghc-${{ steps.setup.outputs.ghc-version }}-
+
+      - name: Build
+        run: cabal build all
+
+      - name: Test
+        run: cabal test all --test-show-details=direct
